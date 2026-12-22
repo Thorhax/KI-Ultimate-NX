@@ -89,8 +89,8 @@ const ramp01 = (u, a, b) => Math.max(0, Math.min(1, u < a ? u / a : u > 1 - b ? 
 function clipPic(im, W, H) {
   const u = im?.getAttribute('src'); if (!u || !im.bitmap_ || im.src !== u) return null; let c = clipTex.get(u); if (c) return c;
   const px = pixelsOf_(im); if (!px) return null; const w = im.naturalWidth, h = im.naturalHeight, k = Math.max(W / w, H / h), ox = (w * k - W) / 2, oy = (h * k - H) / 2, d = new ImageData(w, h);
-  const fx = new Float32Array(w); for (let x = 0; x < w; x++) fx[x] = ramp01(((x + .5) * k - ox) / W, .13, .13);
-  for (let y = 0; y < h; y++) { const fy = ramp01(((y + .5) * k - oy) / H, .10, .12); for (let x = 0, i = y * w * 4; x < w; x++, i += 4) { d.data[i] = px[i]; d.data[i + 1] = px[i + 1]; d.data[i + 2] = px[i + 2]; d.data[i + 3] = px[i + 3] * fy * fx[x]; } }
+  const fx = new Float32Array(w), fy = new Float32Array(h); for (let x = 0; x < w; x++) fx[x] = ramp01(((x + .5) * k - ox) / W, .13, .13); for (let y = 0; y < h; y++) fy[y] = ramp01(((y + .5) * k - oy) / H, .10, .12);
+  d.data.set(px.length === d.data.length ? px : px.subarray(0, d.data.length)); nx.feather(d.data, w, h, fx, fy);   // the alpha in C: a JS loop over the pixels cost ~10 ms a frame
   clipTex.set(u, c = { t: gl.texture(d), w, h, k, ox, oy }); if (clipTex.size > 400) { const [key, o] = clipTex.entries().next().value; gl.free(o.t); clipTex.delete(key); } return c; }
 function feathered(p, X, Y, W, H) { gl.draw(p.t, X, Y, W, H, { sx: p.ox / p.k, sy: p.oy / p.k, sw: W / p.k, sh: H / p.k, filter: true }); }
 function vsCard(t) {
