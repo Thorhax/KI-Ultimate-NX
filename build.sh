@@ -13,4 +13,6 @@ for f in host.c audio.c mips.c arc.c gfx_deko.c third/quickjs/quickjs.c third/qu
   [ $o -nt $f ] && [ $o -nt gfx.h ] && [ $o -nt audio.h ] && [ $o -nt mips.h ] && [ $o -nt arc.h ] && [ $o -nt paint.h ] && [ $o -nt stage.h ] || $B/aarch64-none-elf-gcc $A -O3 -ffp-contract=off -w -Werror=implicit-function-declaration -Werror=incompatible-pointer-types -ffunction-sections -D__SWITCH__ -D_GNU_SOURCE -DQUICKJS_NG_BUILD -Ithird/quickjs -I. -I$DEVKITPRO/libnx/include -I$DEVKITPRO/portlibs/switch/include -c $f -o $o; done
 $B/aarch64-none-elf-gcc -specs=$DEVKITPRO/libnx/switch.specs $A -Wl,--gc-sections out/nx/*.o -L$DEVKITPRO/libnx/lib -L$DEVKITPRO/portlibs/switch/lib -ldeko3d${DK_DEBUG:+d} -lz -lnx -lm -o out/ki-port.elf
 nacptool --create "KI Ultimate (test)" "ki-ultimate port" "0.1" out/ki-port.nacp
-elf2nro out/ki-port.elf out/ki-port.nro --nacp=out/ki-port.nacp --romfsdir=out/romfs; ls -l out/ki-port.nro
+# the icon: the title screen's finished logo (256x256), made locally from a render of the game (not in git: game art)
+ICON=; [ -f art/icon.jpg ] && ICON=--icon=art/icon.jpg
+elf2nro out/ki-port.elf out/ki-port.nro $ICON --nacp=out/ki-port.nacp --romfsdir=out/romfs; ls -l out/ki-port.nro

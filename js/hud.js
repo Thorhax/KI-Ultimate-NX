@@ -64,10 +64,52 @@ function metal(word, spans, top, flash, centre) {
     gl.draw(tex, x, y, l.w * k, l.h * k, { tint: [a, a, a, a], filter: true }); if (flash > 0) gl.draw(tex, x, y, l.w * k, l.h * k, { tint: [flash * .8, flash * .8, flash * .85, 0], add: true });
     const g = num(l.s.style.getPropertyValue('--g'), -1); if (g > -.2 && g < 1.2) for (let n = -6; n < 6; n++) { const u0 = Math.max(0, g + n * .025), u1 = Math.min(1, g + (n + 1) * .025); if (u1 <= u0) continue; const v = .75 * (1 - Math.abs(n + .5) / 6) ** 2 * a; gl.draw(tex, x + l.w * k * u0, y, l.w * k * (u1 - u0), l.h * k, { sx: tex.w * u0, sy: 0, sw: tex.w * (u1 - u0), sh: tex.h, tint: [v, v, v, 0], add: true }); } }
   gl.mode(false); }
+// The VS screen while the fight loads (native-test.js startVersusLoading, style.css .vsload): the page is not drawn then, so
+// its parts are drawn here at style.css's places: the flame backdrop canvas (vs-backdrop.js), each fighter's VS clip
+// (object-fit: cover in 540 x 740, edges feathered by the mask: 13% left / right, 10% top, 12% bottom), the names, VS, the
+// logo turning about its upright axis, the status line and bar.
+const clipTex = new Map(); let backdrop = null;
+// the backdrop (vs-backdrop.js) drawn here rather than on its 2D canvas, which costs ~450 ms a frame on the Switch's CPU: KI2's
+// flame wall (50 frames, 20 a second) in grey times violet, soft grey smoke puffs rising off it in 60 Hz steps
+const FLAMES = 'arcade/art/kinst2/assets/boot/00_anim_', BW = 720, BH = 540; let fx = null;
+function flames(X) {
+  if (!fx) { const d = new ImageData(64, 64); for (let y = 0; y < 64; y++) for (let x = 0; x < 64; x++) { const r = Math.hypot(x + .5 - 32, y + .5 - 32) / 32, i = (y * 64 + x) * 4, [c, a] = r < .5 ? [140 + (120 - 140) * r * 2, 1 + (.45 - 1) * r * 2] : r < 1 ? [120 + (110 - 120) * (r - .5) * 2, .45 * (1 - (r - .5) * 2)] : [110, 0]; d.data[i] = c; d.data[i + 1] = c - 6; d.data[i + 2] = c - 10; d.data[i + 3] = a * 255; }
+    fx = { t0: performance.now(), last: performance.now(), smoke: [], spawn: 0, puff: gl.texture(d), shown: null }; }
+  const now = performance.now(); rect(X, 0, 1440, 1080, [6 / 255, 3 / 255, 10 / 255, 1]);
+  for (let k = 0; k < 50; k++) pic(FLAMES + String(k).padStart(3, '0') + '_160x120.png');   // all asked for at once (kept for the next fight)
+  const f = pic(FLAMES + String(Math.floor((now - fx.t0) / 50) % 50).padStart(3, '0') + '_160x120.png') || fx.shown; if (f) { fx.shown = f; gl.draw(f.t, X, 0, 1440, 1080, { gray: true, tint: [199 / 255, 107 / 255, 1, 1], filter: true }); }
+  let steps = Math.min(30, Math.floor((now - fx.last) / (1000 / 60))); fx.last += steps * 1000 / 60; const R = Math.random;
+  for (let s = 0; s < steps; s++) { fx.spawn += .35; while (fx.spawn >= 1) { fx.spawn--; fx.smoke.push({ x: R() * BW, y: BH * .76 + R() * BH * .2, vx: (R() - .5) * .3, vy: -(.6 + R() * .8), size: 45 + R() * 45, grow: .25 + R() * .4, life: 0, max: 200 + R() * 160, peak: .22 + R() * .12, phase: R() * 6.28 }); }
+    for (const p of fx.smoke) { p.life++; p.x += p.vx + Math.sin(p.phase + p.life * .03) * .25; p.y += p.vy; p.vy *= .995; p.size += p.grow; }
+    fx.smoke = fx.smoke.filter((p) => p.life < p.max); if (fx.smoke.length > 160) fx.smoke.splice(0, fx.smoke.length - 160); }
+  const k = 1440 / BW; for (const p of fx.smoke) { const u = p.life / p.max, a = p.peak * Math.min(1, u * 5) * Math.max(0, 1 - u); if (a > .003) gl.draw(fx.puff, X + (p.x - p.size / 2) * k, (p.y - p.size / 2) * k, p.size * k, p.size * k, { tint: [a, a, a, a], filter: true }); } }
+// a clip frame as a texture with the mask's feathered edges in its alpha (object-fit: cover into W x H, the middle kept):
+// one quad a clip, the fade worked out once per frame picture at its own size
+const ramp01 = (u, a, b) => Math.max(0, Math.min(1, u < a ? u / a : u > 1 - b ? (1 - u) / b : 1));
+function clipPic(im, W, H) {
+  const u = im?.getAttribute('src'); if (!u || !im.bitmap_ || im.src !== u) return null; let c = clipTex.get(u); if (c) return c;
+  const px = pixelsOf_(im); if (!px) return null; const w = im.naturalWidth, h = im.naturalHeight, k = Math.max(W / w, H / h), ox = (w * k - W) / 2, oy = (h * k - H) / 2, d = new ImageData(w, h);
+  const fx = new Float32Array(w); for (let x = 0; x < w; x++) fx[x] = ramp01(((x + .5) * k - ox) / W, .13, .13);
+  for (let y = 0; y < h; y++) { const fy = ramp01(((y + .5) * k - oy) / H, .10, .12); for (let x = 0, i = y * w * 4; x < w; x++, i += 4) { d.data[i] = px[i]; d.data[i + 1] = px[i + 1]; d.data[i + 2] = px[i + 2]; d.data[i + 3] = px[i + 3] * fy * fx[x]; } }
+  clipTex.set(u, c = { t: gl.texture(d), w, h, k, ox, oy }); if (clipTex.size > 400) { const [key, o] = clipTex.entries().next().value; gl.free(o.t); clipTex.delete(key); } return c; }
+function feathered(p, X, Y, W, H) { gl.draw(p.t, X, Y, W, H, { sx: p.ox / p.k, sy: p.oy / p.k, sw: W / p.k, sh: H / p.k, filter: true }); }
+function vsCard(t) {
+  const v = t.vsLoading, n = (i) => t.pick[i].char, X = 240;
+  rect(240, 0, 1440, 1080, [.02, .012, .03, 1]);
+  flames(X);
+  const imgs = v ? [...v.querySelectorAll('.vs-clip img')] : [];
+  for (let i = 0; i < 2; i++) { const x = X + (i ? 1440 - 50 - 540 : 50), p = clipPic(imgs[i], 540, 740); if (p) feathered(p, x, 28 + 120, 540, 740);
+    const glow = i ? '#2fa8ff' : '#b34dff'; text(n(i).name.toUpperCase(), x + 270, 28 + 50, 64, { align: 'center', color: '#fff', shadow: glow, dx: 0, dy: 3, font: 'KIArcade' });
+    text('Killer Instinct' + (n(i).game === 2 ? ' 2' : ''), x + 270, 28 + 100, 22, { align: 'center', color: '#c9a24a', dx: 0, dy: 0 }); }
+  text('VS', 960, 506, 160, { align: 'center', color: '#f4c54a', shadow: '#000', dx: 0, dy: 6, font: 'KIArcade' });
+  const logo = pic('img/ultimate.png'); if (logo) { const w = 170, h = w * logo.h / logo.w, c = Math.cos(clock / 60 / 3.2 * Math.PI * 2), x = 1680 - 24 - w, y = 1080 - 30 - h; if (Math.abs(c) > .02) gl.draw(logo.t, x + w / 2 - w * Math.abs(c) / 2, y, w * Math.abs(c), h, { flip: c < 0, filter: true }); }
+  const s = v?.querySelector('.texture-load-status')?.textContent || t.loadBar?.textContent || 'Loading…', m = /(\d+)\s*\/\s*(\d+)/.exec(s), bar = v?.querySelector('.lb i'), wp = bar ? num(bar.style.width, -1) : -1;
+  text(s.replace(/\s*·?\s*\d+\s*\/\s*\d+/, ''), 960, 1080 - 80 - 18, 28, { align: 'center', color: '#cfe0f0' }); rect(640, 1080 - 56 - 8, 640, 8, rgb('#1b2740'));
+  const f = wp >= 0 ? wp / 100 : m ? m[1] / Math.max(1, m[2]) : 0; if (f > 0) rect(640, 1080 - 56 - 8, 640 * Math.min(1, f), 8, rgb('#7ad0ff')); }
 function hud(t) {
   gl = t.app.gl; clock++; gl.mode(false); gl.clip(null);
-  if (!t.loadingComplete) { const v = t.vsLoading; rect(240, 0, 1440, 1080, [.02, .03, .06, 1]); const n = (i) => t.pick[i].char; for (let i = 0; i < 2; i++) { const x = i ? 1320 : 600; text(n(i).name.toUpperCase(), x, 470, 84, { align: 'center', color: i ? '#f4f4ff' : '#9fd0ff', dx: 4, dy: 4, font: 'KIArcade' }); text('KILLER INSTINCT' + (n(i).game === 2 ? ' 2' : ''), x, 550, 30, { align: 'center', color: '#c9a24a' }); } text('VS', 960, 480, 120, { align: 'center', color: '#ffd25a', dx: 5, dy: 5, font: 'KIArcade' });
-    const s = v?.querySelector('.texture-load-status')?.textContent || t.loadBar?.textContent || 'Loading…', m = /(\d+)\s*\/\s*(\d+)/.exec(s); text(s.replace(/\s*·?\s*\d+\s*\/\s*\d+/, ''), 960, 900, 28, { align: 'center', color: '#cfe0f0' }); rect(560, 940, 800, 10, rgb('#1b2740')); if (m) rect(560, 940, 800 * m[1] / Math.max(1, m[2]), 10, rgb('#7ad0ff')); gl.flush(); return; }
+  if (!t.loadingComplete) { vsCard(t); gl.flush(); return; }
+  if (clipTex.size) { for (const c of clipTex.values()) gl.free(c.t); clipTex.clear(); } if (fx) { gl.free(fx.puff); fx = null; }
   if (!t.world || !t.panels?.[0]?.tip) return; const m = t.world.match;
   side(t, 0); side(t, 1); text(t.world.training ? 'Training' : String(m.seconds), 960, 79, t.world.training ? 30 : 52, { align: 'center', dx: 2, dy: 2 });
   if (t.readyEl && !t.readyEl.hidden) { metal(t.readyWord, t.readyLetters, 170, num(t.readyEl.style.getPropertyValue('--flash')), false); }

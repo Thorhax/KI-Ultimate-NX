@@ -76,4 +76,10 @@ A.render = function (bg) {
   if (compare) { const bad = [m.ram, m.ram2].map((x, i) => nx.differ(x, theirs[i])); if (bad[0] >= 0 || bad[1] >= 0) { if (wrong++ < 5) nx.print('ANNOUNCER differs ' + bad.map((x) => x.toString(16))); } if (checked % 300 === 0) nx.print(`announcer: ${checked} pictures, ${wrong} differ, ${(spent / checked).toFixed(3)} ms each, ${steps} steps in script`); }
   const pixels = this.backgrounds.get(bg); pixels.set(this.framebuffer); return pixels;
 };
+// The slow-frame guard (perf-guard.js) asks RUNNING SLOW / graphics card questions with a menu that takes every pad (main.js).
+// On the Switch what it counts are the hitches of a fight loading, not a slow machine; and it asked in a fight's VS / loading
+// screen, which the port draws itself instead of the page, so the question went unseen and the fight never started until a
+// button happened to answer it; its toasts speak of browser and Windows settings. Here it does nothing: no question, no
+// toast, no effect turned off.
+{ const PG = globalThis.KIPerfGuard; if (PG) { PG.act = function () {}; PG.ask = function () { this.pending = false; this.declined = true; }; PG.askCard = function () { this.cardShown = true; }; } }
 })();
