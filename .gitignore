@@ -1,0 +1,4 @@
+# build output, game packs, and C generated from the arcade ROMs (personal builds only)
+out/
+__pycache__/
+*.o

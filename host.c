@@ -1,0 +1,684 @@
+// host.c: KI Ultimate without a browser. Runs the game's own scripts in QuickJS; js/env.js stands in for the page and
+// this file for what is under it: files, image decoding (on other cores), gamepads, and WebGL (as far as gl.js uses it).
+//   PC:     ki-port <root> [options as key=value]      (gfx_null.c: nothing is drawn)
+//   Switch: ki-port.nro, root sdmc:/switch/ki-ultimate
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+#include <math.h>
+#include <time.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include "quickjs.h"
+#include "gfx.h"
+#include "audio.h"
+#include "mips.h"
+JSValue js_arc(JSContext *c, JSValueConst t, int n, JSValueConst *v); JSValue js_arc_blocks(JSContext *c, JSValueConst t, int n, JSValueConst *v);
+#include "paint.h"
+#include "stage.h"
+#define STB_TRUETYPE_IMPLEMENTATION
+#define STBTT_STATIC
+#include "third/stb_truetype.h"
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_NO_HDR
+#define STBI_NO_LINEAR
+#define STBI_NO_THREAD_LOCALS
+#include "third/stb_image.h"
+#include <zlib.h>   // gunzip / inflate: some 3x faster than stb's decoder
+#ifdef __SWITCH__
+#include <switch.h>
+#else
+#include <pthread.h>
+#endif
+
+static char root[256] = "sdmc:/switch/ki-ultimate";
+static char query[512] = "?match=ki1_jago,ki2_jago&cpu1&artpng&on=ki1:10&debug";
+static int max_frames;
+static bool quit;
+
+// ---- log ----
+static FILE *logf_;
+static void say(const char *f, ...) {
+    char b[4096]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a);
+    printf("%s\n", b); fflush(stdout);
+    if (logf_) { fprintf(logf_, "%s\n", b); fflush(logf_); }
+}
+static double now_ms(void) {
+#ifdef __SWITCH__
+    return armTicksToNs(armGetSystemTick()) / 1e6;
+#else
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+#endif
+}
+
+// ---- files ----
+static void full(char *p, size_t n, const char *name) { snprintf(p, n, "%s/%s", root, name); }
+// game.pak / arcade.pak (pack.py): tens of thousands of small files in one; opening each on the SD card takes milliseconds
+typedef struct { uint64_t hash, off; uint32_t size, zero; } PakFile; static struct { FILE *f; uint32_t n; PakFile *l; uint64_t id; } paks[2];   // id: the pack's size and time (qbc.bin keys)
+enum { PB = 256 << 10, PBN = 24 }; static struct { int pak; int64_t at; uint32_t used; int len; uint8_t *b; } pb[PBN]; static uint32_t pb_clock;
+#include <sys/statvfs.h>
+static void pak_open(void) { struct statvfs vf; if (!statvfs(root, &vf)) say("free space: %.1f GB", (double)vf.f_bavail * vf.f_frsize / 1e9); static const char *names[] = {"game.pak", "arcade.pak"}; for (int i = 0; i < 2; i++) { char p[300]; full(p, sizeof p, names[i]); FILE *f = fopen(p, "rb"); if (!f) continue; setvbuf(f, NULL, _IONBF, 0); uint32_t h[4]; if (fread(h, 1, 16, f) != 16 || memcmp(h, "KIPK", 4)) { fclose(f); continue; }
+        paks[i].l = malloc(h[1] * sizeof(PakFile)); if (fread(paks[i].l, sizeof(PakFile), h[1], f) != h[1]) { fclose(f); continue; } { struct stat st; paks[i].id = fstat(fileno(f), &st) ? 0 : (uint64_t)st.st_size * 0x9e3779b97f4a7c15ull ^ (uint64_t)st.st_mtime; } paks[i].f = f; paks[i].n = h[1]; say("%s: %u files", names[i], h[1]); } }
+static PakFile *pak_find1(const char *s, int *pak) { uint64_t x = 0xcbf29ce484222325ull; for (; *s; s++) x = (x ^ (uint8_t)*s) * 0x100000001b3ull;
+    for (int i = 0; i < 2; i++) { uint32_t a = 0, b = paks[i].n; while (a < b) { uint32_t m = (a + b) / 2; if (paks[i].l[m].hash < x) a = m + 1; else b = m; } if (a < paks[i].n && paks[i].l[a].hash == x) { *pak = i; return &paks[i].l[a]; } } return NULL; }
+static PakFile *pak_find(const char *s, int *pak) { PakFile *f = pak_find1(s, pak); if (f || !paks[0].n) return f; char l[768]; int i = 0; for (; s[i] && i < 767; i++) l[i] = s[i] >= 'A' && s[i] <= 'Z' ? s[i] + 32 : s[i]; l[i] = 0; return pak_find1(l, pak); }
+static size_t pak_read(int pak, int64_t at, uint8_t *d, size_t len) { size_t got = 0; if (len >= PB) { fseeko(paks[pak].f, at, SEEK_SET); return fread(d, 1, len, paks[pak].f); }
+    while (got < len) { int64_t o = (at + got) / PB * PB; int k = 0; for (int i = 0; i < PBN; i++) { if (pb[i].b && pb[i].pak == pak && pb[i].at == o) { k = i; goto have; } if (pb[i].used < pb[k].used) k = i; }
+        if (!pb[k].b) pb[k].b = malloc(PB); fseeko(paks[pak].f, o, SEEK_SET); pb[k].len = (int)fread(pb[k].b, 1, PB, paks[pak].f); pb[k].pak = pak; pb[k].at = o;
+        have: pb[k].used = ++pb_clock; int q = (int)(at + got - o), m = pb[k].len - q; if (m <= 0) break; if ((size_t)m > len - got) m = (int)(len - got); memcpy(d + got, pb[k].b + q, m); got += m; } return got; }
+static JSValue js_read(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // read(name[, offset, length]) -> ArrayBuffer or null
+    char p[768]; const char *s = JS_ToCString(c, v[0]); if (!s) return JS_EXCEPTION; int pak; PakFile *k = pak_find(s, &pak); full(p, sizeof p, s); JS_FreeCString(c, s);
+    if (k) { int64_t off = 0, len = k->size; if (n > 1) JS_ToInt64(c, &off, v[1]); if (n > 2) JS_ToInt64(c, &len, v[2]); if (off > k->size) off = k->size; if (len > k->size - off) len = k->size - off; uint8_t *b = malloc(len + 1); size_t got = pak_read(pak, k->off + off, b, len); JSValue r = JS_NewArrayBufferCopy(c, b, got); free(b); return r; }
+    struct stat st; if (stat(p, &st) || !S_ISREG(st.st_mode)) return JS_NULL;
+    FILE *f = fopen(p, "rb"); if (!f) return JS_NULL;
+    int64_t off = 0, len = st.st_size; if (n > 1) JS_ToInt64(c, &off, v[1]); if (n > 2) JS_ToInt64(c, &len, v[2]);
+    if (off > st.st_size) off = st.st_size; if (len > st.st_size - off) len = st.st_size - off;
+    setvbuf(f, NULL, _IONBF, 0); if (off) fseek(f, off, SEEK_SET);
+    uint8_t *b = malloc(len + 1); size_t got = fread(b, 1, len, f); fclose(f);
+    JSValue r = JS_NewArrayBufferCopy(c, b, got); free(b); return r;
+}
+static JSValue js_size(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
+    char p[768]; const char *s = JS_ToCString(c, v[0]); int pak; PakFile *k = pak_find(s, &pak); full(p, sizeof p, s); JS_FreeCString(c, s); if (k) return JS_NewInt64(c, k->size);
+    struct stat st; return JS_NewInt64(c, stat(p, &st) || !S_ISREG(st.st_mode) ? -1 : (int64_t)st.st_size);
+}
+static uint8_t *bytes_of(JSContext *c, JSValueConst v, size_t *len);
+static JSValue js_write(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
+    char p[768]; const char *s = JS_ToCString(c, v[0]); full(p, sizeof p, s); JS_FreeCString(c, s);
+    size_t len; if (!JS_IsString(v[1])) { uint8_t *b = bytes_of(c, v[1], &len); FILE *f = b ? fopen(p, "wb") : NULL; if (f) { fwrite(b, 1, len, f); fclose(f); } return JS_UNDEFINED; }
+    const char *d = JS_ToCStringLen(c, &len, v[1]); FILE *f = fopen(p, "wb"); if (f) { fwrite(d, 1, len, f); fclose(f); } JS_FreeCString(c, d);
+    return JS_NewBool(c, f != NULL);
+}
+static JSValue js_text(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // UTF-8 bytes -> string
+    size_t len, off = 0, bpe; uint8_t *b = JS_GetTypedArrayType(v[0]) >= 0 ? NULL : JS_GetArrayBuffer(c, &len, v[0]);
+    if (!b) { JS_FreeValue(c, JS_GetException(c)); JSValue a = JS_GetTypedArrayBuffer(c, v[0], &off, &len, &bpe); if (JS_IsException(a)) return a; size_t l; b = JS_GetArrayBuffer(c, &l, a) + off; JS_FreeValue(c, a); }
+    return JS_NewStringLen(c, (char *)b, len);
+}
+static JSValue js_bytes(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
+    size_t len; const char *s = JS_ToCStringLen(c, &len, v[0]); JSValue r = JS_NewArrayBufferCopy(c, (const uint8_t *)s, len); JS_FreeCString(c, s); return r; }
+static void *plain_free(JSRuntime *r, void *o, void *p, size_t n) { if (n) return realloc(p, n); free(p); return NULL; }
+// unpacks raw deflate (window -15) or gzip (31) data into exactly `size` bytes (gzip: grows if the trailer's size was short)
+static uint8_t *unzip(const uint8_t *src, size_t len, int window, size_t *size) {
+    z_stream z = {0}; if (inflateInit2(&z, window) != Z_OK) return NULL; size_t cap = *size ? *size : len * 4 + 64; uint8_t *d = malloc(cap + 1); int r = Z_OK;
+    z.next_in = (Bytef *)src; z.avail_in = (uInt)len;
+    while (d) { z.next_out = d + z.total_out; z.avail_out = (uInt)(cap - z.total_out); r = inflate(&z, Z_NO_FLUSH); if (r == Z_STREAM_END || (r != Z_OK && r != Z_BUF_ERROR)) break;
+        if (z.avail_out) break; if (window < 0) break; uint8_t *e = realloc(d, (cap *= 2) + 1); if (!e) { free(d); d = NULL; } else d = e; }
+    size_t got = z.total_out; inflateEnd(&z); if (!d || r != Z_STREAM_END || (window < 0 && got != *size)) { free(d); return NULL; } *size = got; return d; }
+static JSValue js_gunzip(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
+    size_t len; uint8_t *b = JS_GetArrayBuffer(c, &len, v[0]); if (!b) return JS_EXCEPTION;
+    if (len < 18 || b[0] != 0x1f || b[1] != 0x8b) return JS_ThrowTypeError(c, "not gzip");
+    size_t size = b[len - 4] | b[len - 3] << 8 | b[len - 2] << 16 | (uint32_t)b[len - 1] << 24; uint8_t *d = unzip(b, len, 31, &size);
+    if (!d) return JS_ThrowTypeError(c, "bad gzip"); return JS_NewArrayBuffer(c, d, size, 0, plain_free, NULL, false); }
+static JSValue js_inflate(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // inflate(buffer, offset, bytes, bytes unpacked) -> ArrayBuffer
+    size_t len; uint8_t *b = JS_GetArrayBuffer(c, &len, v[0]); int64_t off, z, u; if (!b) return JS_EXCEPTION; JS_ToInt64(c, &off, v[1]); JS_ToInt64(c, &z, v[2]); JS_ToInt64(c, &u, v[3]); if (off < 0 || z < 0 || u < 0 || off + z > (int64_t)len) return JS_ThrowRangeError(c, "inflate");
+    size_t size = u; uint8_t *d = unzip(b + off, z, -15, &size); if (!d) return JS_ThrowTypeError(c, "bad deflate data"); return JS_NewArrayBuffer(c, d, u, 0, plain_free, NULL, false); }
+
+// ---- images: Bitmap {width, height, close(), pixels()}, RGBA with alpha multiplied in ----
+typedef struct { int w, h; uint8_t *px; } Bitmap;
+static JSClassID bitmap_id;
+static long bitmap_bytes;
+static void bitmap_drop(Bitmap *b) { if (b->px) { bitmap_bytes -= 4L * b->w * b->h; free(b->px); b->px = NULL; } }
+static void bitmap_final(JSRuntime *rt, JSValueConst v) { Bitmap *b = JS_GetOpaque(v, bitmap_id); if (b) { bitmap_drop(b); free(b); } }
+static const JSClassDef bitmap_class = {"ImageBitmap", .finalizer = bitmap_final};
+static JSValue bitmap_new(JSContext *c, int w, int h, uint8_t *px) {
+    Bitmap *b = malloc(sizeof *b); b->w = w; b->h = h; b->px = px; bitmap_bytes += 4L * w * h;
+    JSValue o = JS_NewObjectClass(c, bitmap_id); JS_SetOpaque(o, b);
+    JS_SetPropertyStr(c, o, "width", JS_NewInt32(c, w)); JS_SetPropertyStr(c, o, "height", JS_NewInt32(c, h)); return o;
+}
+static JSValue js_bitmap_close(JSContext *c, JSValueConst t, int n, JSValueConst *v) { Bitmap *b = JS_GetOpaque(t, bitmap_id); if (b) bitmap_drop(b); return JS_UNDEFINED; }
+static JSValue js_bitmap_pixels(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
+    Bitmap *b = JS_GetOpaque(t, bitmap_id); return b && b->px ? JS_NewArrayBufferCopy(c, b->px, 4L * b->w * b->h) : JS_NULL; }
+static void premultiply(uint8_t *d, const uint8_t *s, size_t px) {
+    for (size_t i = 0; i < px; i++, d += 4, s += 4) { unsigned a = s[3]; if (a == 255) memcpy(d, s, 4); else if (!a) memset(d, 0, 4);
+        else { for (int k = 0; k < 3; k++) { unsigned x = s[k] * a + 128; d[k] = (x + (x >> 8)) >> 8; } d[3] = a; } }
+}
+static uint8_t *bytes_of(JSContext *c, JSValueConst v, size_t *len) {   // ArrayBuffer or typed array
+    // asked the right way round: the wrong getter raises an error, and its back-trace cost some 20 us on the Switch, per array and call
+    uint8_t *b; *len = 0; if (JS_GetTypedArrayType(v) < 0) { if (!JS_IsArrayBuffer(v)) return NULL; b = JS_GetArrayBuffer(c, len, v); if (!b) JS_FreeValue(c, JS_GetException(c)); return b; }
+    size_t off, bpe, all; JSValue a = JS_GetTypedArrayBuffer(c, v, &off, len, &bpe); if (JS_IsException(a)) { JS_FreeValue(c, JS_GetException(c)); return NULL; }
+    b = JS_GetArrayBuffer(c, &all, a); JS_FreeValue(c, a); return b ? b + off : NULL;
+}
+static JSValue js_bitmap(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // bitmap(w, h, rgba, premultiply)
+    int w, h; JS_ToInt32(c, &w, v[0]); JS_ToInt32(c, &h, v[1]); size_t len; uint8_t *s = bytes_of(c, v[2], &len);
+    if (!s || len < 4L * w * h) return JS_ThrowTypeError(c, "bitmap data"); uint8_t *d = malloc(4L * w * h);
+    if (JS_ToBool(c, v[3])) premultiply(d, s, (size_t)w * h); else memcpy(d, s, 4L * w * h); return bitmap_new(c, w, h, d);
+}
+// ---- sounds (audio.c) ----
+static JSClassID sound_id; static void sound_free(JSRuntime *rt, JSValue v) { Sound *s = JS_GetOpaque(v, sound_id); if (s) sound_unref(s); }
+static JSClassDef sound_class = {"Sound", .finalizer = sound_free};
+static JSValue sound_new(JSContext *c, Sound *s) { JSValue o = JS_NewObjectClass(c, sound_id); JS_SetOpaque(o, s); JS_SetPropertyStr(c, o, "length", JS_NewInt32(c, s->len)); JS_SetPropertyStr(c, o, "rate", JS_NewInt32(c, s->rate)); JS_SetPropertyStr(c, o, "channels", JS_NewInt32(c, s->ch)); return o; }
+// decode queue
+typedef struct Job { struct Job *next; int id, kind, w, h; double ratio; Sound *snd, *from; size_t len; uint8_t *in, *out; } Job;
+static Job *todo, **todo_end = &todo, *done_; static int workers = 3, working;
+#ifdef __SWITCH__
+static Mutex lock_; static CondVar cv; static Thread th[3];
+#define LOCK mutexLock(&lock_)
+#define UNLOCK mutexUnlock(&lock_)
+#define WAIT condvarWait(&cv, &lock_)
+#define WAKE condvarWakeOne(&cv)
+#else
+static pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t cv = PTHREAD_COND_INITIALIZER; static pthread_t th[3];
+#define LOCK pthread_mutex_lock(&lock_)
+#define UNLOCK pthread_mutex_unlock(&lock_)
+#define WAIT pthread_cond_wait(&cv, &lock_)
+#define WAKE pthread_cond_signal(&cv)
+#endif
+static void decode(Job *j) { int k;
+    if (j->kind == 1) { Sound *s = calloc(1, sizeof *s); s->refs = 1; if (sound_decode(s, j->in, j->len)) j->snd = s; else free(s); free(j->in); j->in = NULL; return; }
+    if (j->kind == 2) { j->snd = calloc(1, sizeof *j->snd); j->snd->refs = 1; sound_pitch(j->snd, j->from, j->ratio); sound_unref(j->from); return; }
+    uint8_t *p = stbi_load_from_memory(j->in, (int)j->len, &j->w, &j->h, &k, 4); free(j->in); j->in = NULL; if (p) premultiply(p, p, (size_t)j->w * j->h); j->out = p; }
+static void work(void) { for (;;) { LOCK; while (!todo) WAIT; Job *j = todo; todo = j->next; if (!todo) todo_end = &todo; UNLOCK; if (j->id < 0) return; LOCK; working++; UNLOCK; decode(j); LOCK; working--; j->next = done_; done_ = j; UNLOCK; } }
+#ifdef __SWITCH__
+static void worker(void *a) { work(); }
+#else
+static void *worker(void *a) { work(); return NULL; }
+#endif
+static void push(Job *j) { j->next = NULL; LOCK; *todo_end = j; todo_end = &j->next; UNLOCK; WAKE; }
+static JSValue js_decode(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // decode(id, bytes): finished(…) later
+    size_t len; uint8_t *b = bytes_of(c, v[1], &len); if (!b) return JS_ThrowTypeError(c, "image bytes");
+    Job *j = calloc(1, sizeof *j); JS_ToInt32(c, &j->id, v[0]); j->in = malloc(len); memcpy(j->in, b, len); j->len = len; push(j); return JS_UNDEFINED; }
+static JSValue js_decoded(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // decoded(fn): fn(id, Bitmap | null) for each finished one
+    LOCK; Job *l = done_; done_ = NULL; UNLOCK; int k = 0;
+    while (l) { Job *j = l; l = j->next; JSValue a[2] = {JS_NewInt32(c, j->id), j->snd ? sound_new(c, j->snd) : j->out ? bitmap_new(c, j->w, j->h, j->out) : JS_NULL};
+        JSValue r = JS_Call(c, v[0], JS_UNDEFINED, 2, a); JS_FreeValue(c, a[1]); if (JS_IsException(r)) JS_FreeValue(c, JS_GetException(c)); else JS_FreeValue(c, r); free(j); k++; }
+    return JS_NewInt32(c, k); }
+
+static JSValue js_sound_decode(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // soundDecode(id, bytes)
+    size_t len; uint8_t *b = bytes_of(c, v[1], &len); if (!b) return JS_ThrowTypeError(c, "sound bytes"); Job *j = calloc(1, sizeof *j); j->kind = 1; JS_ToInt32(c, &j->id, v[0]); j->in = malloc(len); memcpy(j->in, b, len); j->len = len; push(j); return JS_UNDEFINED; }
+static JSValue js_sound_pitch(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // soundPitch(id, sound, ratio)
+    Sound *s = JS_GetOpaque(v[1], sound_id); if (!s) return JS_ThrowTypeError(c, "sound"); Job *j = calloc(1, sizeof *j); j->kind = 2; JS_ToInt32(c, &j->id, v[0]); JS_ToFloat64(c, &j->ratio, v[2]); sound_ref(s); j->from = s; push(j); return JS_UNDEFINED; }
+static JSValue js_sound_peek(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // soundPeek(sound, channel, Float32Array): samples spread evenly over the sound
+    Sound *s = JS_GetOpaque(v[0], sound_id); int ch; JS_ToInt32(c, &ch, v[1]); size_t len; float *o = (float *)bytes_of(c, v[2], &len); if (!s || !o) return JS_UNDEFINED; len /= 4; if (ch >= s->ch) ch = s->ch - 1; for (size_t i = 0; i < len; i++) o[i] = s->pcm[(size_t)((double)i * s->len / len) * s->ch + ch] / 32768.f; return JS_UNDEFINED; }
+static JSValue js_play(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // play(sound, when, offset, loop, from, to, rate, left, right) -> voice
+    Sound *s = JS_GetOpaque(v[0], sound_id); double f[9] = {0}; for (int i = 1; i < 9; i++) if (i != 3) JS_ToFloat64(c, &f[i], v[i]); return s ? JS_NewInt32(c, voice_play(s, f[1], f[2], JS_ToBool(c, v[3]), f[4], f[5], f[6], f[7], f[8])) : JS_NewInt32(c, 0); }
+static JSValue js_gain(JSContext *c, JSValueConst t, int n, JSValueConst *v) { int id; double l, r; JS_ToInt32(c, &id, v[0]); JS_ToFloat64(c, &l, v[1]); JS_ToFloat64(c, &r, v[2]); voice_gain(id, l, r); return JS_UNDEFINED; }
+static JSValue js_stop(JSContext *c, JSValueConst t, int n, JSValueConst *v) { int id; JS_ToInt32(c, &id, v[0]); voice_stop(id); return JS_UNDEFINED; }
+static JSValue js_ended(JSContext *c, JSValueConst t, int n, JSValueConst *v) { int id[512], k = audio_ended(id, 512); if (!k) return JS_NULL; JSValue a = JS_NewArray(c); for (int i = 0; i < k; i++) JS_SetPropertyUint32(c, a, i, JS_NewInt32(c, id[i])); return a; }
+static JSValue js_atime(JSContext *c, JSValueConst t, int n, JSValueConst *v) { return JS_NewFloat64(c, audio_time()); }
+
+// ---- text ----
+static struct { stbtt_fontinfo f; uint8_t *data; } fonts[8]; static int font_n;
+static JSValue js_font(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // font(bytes) -> number, -1 if it is none
+    size_t len; uint8_t *b = bytes_of(c, v[0], &len); if (!b || font_n == 8) return JS_NewInt32(c, -1); uint8_t *d = malloc(len); memcpy(d, b, len); if (!stbtt_InitFont(&fonts[font_n].f, d, stbtt_GetFontOffsetForIndex(d, 0))) { free(d); return JS_NewInt32(c, -1); } fonts[font_n].data = d; return JS_NewInt32(c, font_n++); }
+static unsigned utf8(const char **p) { const uint8_t *s = (const uint8_t *)*p; unsigned a = *s++; int k = a >= 0xF0 ? 3 : a >= 0xE0 ? 2 : a >= 0xC0 ? 1 : 0; if (k) a &= 0x3F >> k; while (k-- && (*s & 0xC0) == 0x80) a = a << 6 | (*s++ & 63); *p = (const char *)s; return a; }
+// a character the font lacks comes from native/symbols.ttf (DejaVu Sans Bold: arrows, triangles)
+static stbtt_fontinfo *symbols(void) { static stbtt_fontinfo f; static int state; if (!state) { state = 1; char p[300]; full(p, sizeof p, "native/symbols.ttf"); FILE *h = fopen(p, "rb"); if (h) { fseek(h, 0, SEEK_END); long n = ftell(h); rewind(h); uint8_t *d = malloc(n); if (d && fread(d, 1, n, h) == (size_t)n && stbtt_InitFont(&f, d, 0)) state = 2; fclose(h); } } return state == 2 ? &f : NULL; }
+static int glyph(stbtt_fontinfo **f, float *k, float px, unsigned ch) { int g = stbtt_FindGlyphIndex(*f, ch); if (g || ch < 0x80) return g; stbtt_fontinfo *o = symbols(); int q = o ? stbtt_FindGlyphIndex(o, ch) : 0; if (!q) return 0; *f = o; *k = stbtt_ScaleForMappingEmToPixels(o, px); return q; }
+static JSValue js_text_shape(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // glyphs(font, px, text, spacing, stroke radius, measure only) -> {x, y, w, h, advance, alpha}; x, y from the pen start on the baseline
+    int id; double px, sp, rad; JS_ToInt32(c, &id, v[0]); JS_ToFloat64(c, &px, v[1]); JS_ToFloat64(c, &sp, v[3]); JS_ToFloat64(c, &rad, v[4]); if (id < 0 || id >= font_n) return JS_NULL; stbtt_fontinfo *f0 = &fonts[id].f, *f, *was = NULL; float k0 = stbtt_ScaleForMappingEmToPixels(f0, px), k, pen = 0;
+    const char *s = JS_ToCString(c, v[2]); int x0 = 1 << 20, y0 = x0, x1 = -x0, y1 = -x0, prev = 0; for (int pass = 0; pass < 1; pass++) for (const char *p = s; *p;) { f = f0; k = k0; int g = glyph(&f, &k, px, utf8(&p)), a, b, e, d, adv, lsb; if (prev && was == f) pen += k * stbtt_GetGlyphKernAdvance(f, prev, g); stbtt_GetGlyphBitmapBoxSubpixel(f, g, k, k, pen - floorf(pen), 0, &a, &b, &e, &d); int o = (int)floorf(pen); if (e > a) { if (o + a < x0) x0 = o + a; if (b < y0) y0 = b; if (o + e > x1) x1 = o + e; if (d > y1) y1 = d; } stbtt_GetGlyphHMetrics(f, g, &adv, &lsb); pen += adv * k + sp; prev = g; was = f; }
+    if (x1 < x0) x0 = x1 = y0 = y1 = 0; int r = (int)ceil(rad), w = x1 - x0 + 2 * r, h = y1 - y0 + 2 * r; JSValue o = JS_NewObject(c); JS_SetPropertyStr(c, o, "x", JS_NewInt32(c, x0 - r)); JS_SetPropertyStr(c, o, "y", JS_NewInt32(c, y0 - r)); JS_SetPropertyStr(c, o, "w", JS_NewInt32(c, w)); JS_SetPropertyStr(c, o, "h", JS_NewInt32(c, h)); JS_SetPropertyStr(c, o, "advance", JS_NewFloat64(c, pen));
+    if (!JS_ToBool(c, v[5]) && w > 0 && h > 0) { uint8_t *m = calloc(w, h); pen = 0; prev = 0;
+        for (const char *p = s; *p;) { f = f0; k = k0; int g = glyph(&f, &k, px, utf8(&p)), gw, gh, gx, gy, adv, lsb; if (prev && was == f) pen += k * stbtt_GetGlyphKernAdvance(f, prev, g); int o2 = (int)floorf(pen); uint8_t *b = stbtt_GetGlyphBitmapSubpixel(f, k, k, pen - o2, 0, g, &gw, &gh, &gx, &gy);
+            if (b) { for (int y = 0; y < gh; y++) for (int x = 0; x < gw; x++) { int X = o2 + gx + x - x0 + r, Y = gy + y - y0 + r; if (X >= 0 && X < w && Y >= 0 && Y < h && b[y * gw + x] > m[Y * w + X]) m[Y * w + X] = b[y * gw + x]; } stbtt_FreeBitmap(b, NULL); } stbtt_GetGlyphHMetrics(f, g, &adv, &lsb); pen += adv * k + sp; prev = g; was = f; }
+        if (r) { uint8_t *q = calloc(w, h); for (int dy = -r; dy <= r; dy++) for (int dx = -r; dx <= r; dx++) { float e = rad + .5f - sqrtf(dx * dx + dy * dy); if (e <= 0) continue; int cov = e >= 1 ? 256 : (int)(e * 256); for (int y = dy > 0 ? dy : 0; y < h + (dy < 0 ? dy : 0); y++) for (int x = dx > 0 ? dx : 0; x < w + (dx < 0 ? dx : 0); x++) { int a = m[(y - dy) * w + x - dx] * cov >> 8; if (a > q[y * w + x]) q[y * w + x] = a; } } free(m); m = q; }
+        JS_SetPropertyStr(c, o, "alpha", JS_NewArrayBufferCopy(c, m, (size_t)w * h)); free(m); }
+    JS_FreeCString(c, s); return o; }
+enum { OVER, SRC_IN, ATOP, DST_OUT, DST_IN, LIGHTER, COPY, MULTIPLY, DST_OVER, SCREEN }; static inline void mixpx(int op, uint8_t *d, int r, int g, int b, int a);
+static JSValue js_ink(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // ink(dst, w, h, x, y, alpha, aw, ah, one rgba per canvas row, op): coverage painted in colour
+    int k[10]; for (int i = 1; i < 10; i++) if (i != 5 && i != 8) JS_ToInt32(c, &k[i], v[i]); size_t l; uint8_t *d = bytes_of(c, v[0], &l), *a = bytes_of(c, v[5], &l), *q = bytes_of(c, v[8], &l); if (!d || !a || !q) return JS_UNDEFINED;
+    for (int y = 0; y < k[7]; y++) { int Y = k[4] + y; if (Y < 0 || Y >= k[2]) continue; uint8_t *e = q + Y * 4; for (int x = 0; x < k[6]; x++) { int X = k[3] + x, g = a[y * k[6] + x]; if (g && X >= 0 && X < k[1]) mixpx(k[9], d + (size_t)(Y * k[1] + X) * 4, e[0], e[1], e[2], e[3] * g / 255); } } return JS_UNDEFINED; }
+
+// ---- 2D canvas pixels (straight alpha): fill and scaled picture, for env.js Context2D ----
+static inline void mixpx(int op, uint8_t *d, int r, int g, int b, int a) {
+    if (op == OVER) { if (a >= 255) { d[0] = r; d[1] = g; d[2] = b; d[3] = 255; return; } if (a <= 0) return; int da = d[3] * (255 - a) / 255, o = a + da; if (!o) return; d[0] = (r * a + d[0] * da) / o; d[1] = (g * a + d[1] * da) / o; d[2] = (b * a + d[2] * da) / o; d[3] = o; return; }
+    int t; switch (op) { case SRC_IN: d[3] = a * d[3] / 255; d[0] = r; d[1] = g; d[2] = b; break; case ATOP: d[0] += (r - d[0]) * a / 255; d[1] += (g - d[1]) * a / 255; d[2] += (b - d[2]) * a / 255; break;
+    case DST_OUT: d[3] = d[3] * (255 - a) / 255; break; case DST_IN: d[3] = d[3] * a / 255; break; case COPY: d[0] = r; d[1] = g; d[2] = b; d[3] = a; break;
+    case LIGHTER: t = d[0] + r * a / 255; d[0] = t > 255 ? 255 : t; t = d[1] + g * a / 255; d[1] = t > 255 ? 255 : t; t = d[2] + b * a / 255; d[2] = t > 255 ? 255 : t; if (a > d[3]) d[3] = a; break;
+    case DST_OVER: { int da = d[3], q = a * (255 - da) / 255, o = da + q; if (o) { d[0] = (d[0] * da + r * q) / o; d[1] = (d[1] * da + g * q) / o; d[2] = (d[2] * da + b * q) / o; d[3] = o; } break; }
+    case SCREEN: d[0] = 255 - (255 - d[0]) * (255 - r * a / 255) / 255; d[1] = 255 - (255 - d[1]) * (255 - g * a / 255) / 255; d[2] = 255 - (255 - d[2]) * (255 - b * a / 255) / 255; if (a > d[3]) d[3] = a; break;
+    case MULTIPLY: d[0] = d[0] * (255 - a + r * a / 255) / 255; d[1] = d[1] * (255 - a + g * a / 255) / 255; d[2] = d[2] * (255 - a + b * a / 255) / 255; break; } }
+static JSValue js_fill(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // fill(pixels, width, x0, y0, x1, y1, op, r, g, b, a)
+    int k[11]; for (int i = 1; i < 11; i++) JS_ToInt32(c, &k[i], v[i]); size_t len; uint8_t *d = bytes_of(c, v[0], &len); if (!d) return JS_UNDEFINED;
+    for (int y = k[3]; y < k[5]; y++) for (int x = k[2]; x < k[4]; x++) mixpx(k[6], d + (size_t)(y * k[1] + x) * 4, k[7], k[8], k[9], k[10]); return JS_UNDEFINED; }
+static JSValue js_blit(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // blit(dst, width, x0, y0, x1, y1, op, alpha, src, sw, sh, u0, v0, du, dv)
+    int k[11]; double f[15]; for (int i = 1; i < 11; i++) if (i != 8) JS_ToInt32(c, &k[i], v[i]); for (int i = 11; i < 15; i++) JS_ToFloat64(c, &f[i], v[i]);
+    size_t a, b; uint8_t *d = bytes_of(c, v[0], &a), *s = bytes_of(c, v[8], &b); if (!d || !s) return JS_UNDEFINED;
+    for (int y = k[3]; y < k[5]; y++) { int q = (int)floor(f[12] + (y - k[3]) * f[14]); if (q < 0 || q >= k[10]) continue; for (int x = k[2]; x < k[4]; x++) { int p = (int)floor(f[11] + (x - k[2]) * f[13]); if (p < 0 || p >= k[9]) continue;
+        const uint8_t *e = s + (size_t)(q * k[9] + p) * 4; mixpx(k[6], d + (size_t)(y * k[1] + x) * 4, e[0], e[1], e[2], e[3] * k[7] / 255); } } return JS_UNDEFINED; }
+
+static JSValue js_mips(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // mips(ram, ram2, low words, high words, hi/lo Int32Array(4), pc, end, skip Int32Array, limit) -> pc
+    size_t l; Mips m; m.ram = bytes_of(c, v[0], &l); m.ram2 = bytes_of(c, v[1], &l); int32_t *a = (int32_t *)bytes_of(c, v[2], &l), *b = (int32_t *)bytes_of(c, v[3], &l), *h = (int32_t *)bytes_of(c, v[4], &l); int32_t pc, end, lim; JS_ToInt32(c, &pc, v[5]); JS_ToInt32(c, &end, v[6]); uint32_t *sk = (uint32_t *)bytes_of(c, v[7], &l); JS_ToInt32(c, &lim, v[8]);
+    #define J(x, y) ((int64_t)((uint64_t)(uint32_t)(y) << 32 | (uint32_t)(x)))
+    for (int i = 0; i < 32; i++) m.r[i] = J(a[i], b[i]); m.hi = J(h[0], h[1]); m.lo = J(h[2], h[3]); int64_t k = 0; uint32_t r = mips_run(&m, pc, end, sk, l / 4, lim, &k);
+    for (int i = 0; i < 32; i++) { a[i] = (int32_t)m.r[i]; b[i] = m.r[i] >> 32; } h[0] = m.hi; h[1] = m.hi >> 32; h[2] = m.lo; h[3] = m.lo >> 32; return JS_NewInt32(c, (int32_t)r); }
+static JSValue js_differ(JSContext *c, JSValueConst t, int n, JSValueConst *v) { size_t a, b; uint8_t *x = bytes_of(c, v[0], &a), *y = bytes_of(c, v[1], &b); if (a == b && !memcmp(x, y, a)) return JS_NewInt32(c, -1); size_t i = 0; while (i < a && i < b && x[i] == y[i]) i++; return JS_NewInt64(c, i); }   // differ(a, b): first byte that differs, -1
+static JSValue js_unmultiply(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // unmultiply(from, to)
+    size_t a, b; uint8_t *s = bytes_of(c, v[0], &a), *d = bytes_of(c, v[1], &b); if (!s || !d) return JS_UNDEFINED; if (b < a) a = b;
+    for (size_t i = 0; i + 3 < a; i += 4) { int q = s[i + 3]; if (q == 255) memcpy(d + i, s + i, 4); else if (q) { for (int k = 0; k < 3; k++) { int x = (s[i + k] * 255 + q / 2) / q; d[i + k] = x > 255 ? 255 : x; } d[i + 3] = q; } } return JS_UNDEFINED; }
+
+// ---- the game's whole-picture loops (320x240 arcade pixels), done here for js/overrides.js ----
+static JSValue js_rgb555(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // rgb555(u16 pixels, rgba): opaque
+    size_t a, b; uint16_t *s = (uint16_t *)bytes_of(c, v[0], &a); uint8_t *d = bytes_of(c, v[1], &b); if (!s || !d) return JS_UNDEFINED;
+    static uint8_t five[32]; if (!five[31]) for (int i = 0; i < 32; i++) five[i] = (uint8_t)lrint(i * 255 / 31.0);
+    size_t m = a / 2 < b / 4 ? a / 2 : b / 4; for (size_t i = 0; i < m; i++, d += 4) { unsigned x = s[i]; d[0] = five[x & 31]; d[1] = five[x >> 5 & 31]; d[2] = five[x >> 10 & 31]; d[3] = 255; } return JS_UNDEFINED; }
+static JSValue js_motion(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // motion(this view's u16, the one before, i8 row shifts): undo the xor (native-stage-motion.js decode)
+    size_t a; uint16_t *p = (uint16_t *)bytes_of(c, v[0], &a), *q = (uint16_t *)bytes_of(c, v[1], &a); int8_t *r = (int8_t *)bytes_of(c, v[2], &a); if (!p || !q || !r) return JS_UNDEFINED;
+    for (int y = 0; y < 240; y++) for (int x = 0; x < 320; x++) { int e = x - r[y]; if (e >= 0 && e < 320) p[y * 320 + x] ^= q[y * 320 + e]; } return JS_UNDEFINED; }
+static JSValue js_shares(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // shares(black, grey, dim, mul, col) -> [x0, y0, x1, y1]: native-announcer-ki1.js step()
+    size_t l; uint16_t *a = (uint16_t *)bytes_of(c, v[0], &l), *g = (uint16_t *)bytes_of(c, v[1], &l), *d = (uint16_t *)bytes_of(c, v[2], &l); uint8_t *mul = bytes_of(c, v[3], &l), *col = bytes_of(c, v[4], &l); int b[4] = {320, 240, -1, -1};
+    static uint8_t share[9], five[32]; if (!share[8]) { for (int i = 0; i < 9; i++) share[i] = (uint8_t)floor(i / 8.0 * 255 + .5); for (int i = 0; i < 32; i++) five[i] = (uint8_t)lrint(i * 255 / 31.0); }
+    for (int i = 0; i < 76800; i++, mul += 4, col += 4) { mul[3] = 255; col[3] = 0; if (!a[i] && g[i] == 0x2108) { mul[0] = mul[1] = mul[2] = 255; col[0] = col[1] = col[2] = 0; continue; }
+        int x = i % 320, y = i / 320; if (x < b[0]) b[0] = x; if (x > b[2]) b[2] = x; if (y < b[1]) b[1] = y; if (y > b[3]) b[3] = y;
+        for (int k = 0, sh = 0; k < 3; k++, sh += 5) { int q = a[i] >> sh & 31, f = (g[i] >> sh & 31) - q; mul[k] = q <= 23 ? share[f < 0 ? 0 : f > 8 ? 8 : f] : q < 31 && (d[i] >> sh & 31) > q ? 255 : 0; col[k] = five[q]; } }
+    JSValue r = JS_NewArray(c); for (int i = 0; i < 4; i++) JS_SetPropertyUint32(c, r, i, JS_NewInt32(c, b[i])); return r; }
+
+// ---- the page (js/page.js): pictures are premultiplied RGBA ----
+#define NUM(i) ({ double x_ = 0; JS_ToFloat64(c, &x_, v[i]); x_; })
+static const Shape *shape_of(JSContext *c, JSValueConst v, Shape *s) { size_t l; float *f = JS_IsObject(v) ? (float *)bytes_of(c, v, &l) : NULL; if (!f) return NULL; memcpy(s, f, sizeof *s); return s; }
+static JSValue js_shape(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // shape(dst, w, h, shape, hole | null, keep | null, paint): Float32Arrays as in paint.h
+    size_t l; uint8_t *d = bytes_of(c, v[0], &l); Shape a, b, k; const Shape *s = shape_of(c, v[3], &a), *h = shape_of(c, v[4], &b), *q = shape_of(c, v[5], &k); float *p = (float *)bytes_of(c, v[6], &l); if (d && s && p) paint_shape(d, NUM(1), NUM(2), s, h, q, p); return JS_UNDEFINED; }
+static JSValue js_side(JSContext *c, JSValueConst t, int n, JSValueConst *v) { size_t l; uint8_t *d = bytes_of(c, v[0], &l); Shape a, b; float *p = (float *)bytes_of(c, v[5], &l), *q = (float *)bytes_of(c, v[7], &l); if (d && p && q && shape_of(c, v[3], &a) && shape_of(c, v[4], &b)) paint_side(d, NUM(1), NUM(2), &a, &b, p, NUM(6), q); return JS_UNDEFINED; }   // side(dst, w, h, outside, inside, rgba, which, widths)
+static JSValue js_polygon(JSContext *c, JSValueConst t, int n, JSValueConst *v) { size_t l; uint8_t *d = bytes_of(c, v[0], &l); float *p = (float *)bytes_of(c, v[3], &l); if (d && p) paint_polygon(d, NUM(1), NUM(2), p, l / 8); return JS_UNDEFINED; }   // polygon(dst, w, h, points)
+static const uint8_t *source(JSContext *c, JSValueConst o, int *w, int *h); static bool unpack_premul;
+static JSValue js_picture(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // picture(dst, w, h, source, x, y, width, height, repeat x, repeat y, keep shape | null, smooth)
+    size_t l; uint8_t *d = bytes_of(c, v[0], &l); int W = NUM(1), H = NUM(2), sw, sh; bool was = unpack_premul; unpack_premul = true; const uint8_t *s = source(c, v[3], &sw, &sh); unpack_premul = was; double X = NUM(4), Y = NUM(5), w = NUM(6), h = NUM(7); bool rx = JS_ToBool(c, v[8]), ry = JS_ToBool(c, v[9]), smooth = JS_ToBool(c, v[11]); Shape k; const Shape *q = shape_of(c, v[10], &k); if (!d || !s || w <= 0 || h <= 0) return JS_UNDEFINED;
+    if (!smooth && w == sw && h == sh && X == floor(X) && Y == floor(Y)) {   // a tile as it is: patterns over large boxes, mostly empty
+        for (int y = 0; y < H; y++) { int py = y - (int)Y; if (ry) { py %= sh; if (py < 0) py += sh; } else if (py < 0 || py >= sh) continue; const uint8_t *row = s + (size_t)py * sw * 4; bool any = false; for (int i = 0; i < sw && !any; i++) any = row[i * 4 + 3]; if (!any) continue; int px = -(int)X; if (rx) { px %= sw; if (px < 0) px += sw; }
+            uint8_t *e = d + (size_t)y * W * 4; for (int x = 0; x < W; x++, px++, e += 4) { if (px >= sw) { if (!rx) break; px = 0; } if (px < 0) continue; const uint8_t *p = row + px * 4; if (!p[3]) continue; float cv = q ? cover(q, x + .5f, y + .5f) : 1; if (cv <= 0) continue; float i = 1 - p[3] * cv / 255; for (int j = 0; j < 4; j++) { float z = p[j] * cv + e[j] * i + .5f; e[j] = z > 255 ? 255 : z; } } } return JS_UNDEFINED; }
+    double ux = sw / w, uy = sh / h; int nx = smooth && ux > 1 ? (int)ceil(ux) : 1, ny = smooth && uy > 1 ? (int)ceil(uy) : 1; if (nx > 8) nx = 8; if (ny > 8) ny = 8;
+    for (int y = 0; y < H; y++) { double py = y + .5 - Y; if (ry) { py = fmod(py, h); if (py < 0) py += h; } else if (py < 0 || py >= h) continue; for (int x = 0; x < W; x++) { double px = x + .5 - X; if (rx) { px = fmod(px, w); if (px < 0) px += w; } else if (px < 0 || px >= w) continue; float cv = q ? cover(q, x + .5f, y + .5f) : 1; if (cv <= 0) continue; float o[4] = {0};
+            for (int j = 0; j < ny; j++) for (int i = 0; i < nx; i++) { double fx = (px + (i + .5) / nx - .5) * ux, fy = (py + (j + .5) / ny - .5) * uy; if (!smooth) { int a = fx, b = fy; a = a < 0 ? 0 : a >= sw ? sw - 1 : a; b = b < 0 ? 0 : b >= sh ? sh - 1 : b; for (int m = 0; m < 4; m++) o[m] += s[((size_t)b * sw + a) * 4 + m]; continue; }
+                fx -= .5; fy -= .5; int a = floor(fx), b = floor(fy); float gx = fx - a, gy = fy - b; for (int e = 0; e < 4; e++) { int A = a + (e & 1), B = b + (e >> 1); float z = ((e & 1) ? gx : 1 - gx) * ((e >> 1) ? gy : 1 - gy); A = A < 0 ? 0 : A >= sw ? sw - 1 : A; B = B < 0 ? 0 : B >= sh ? sh - 1 : B; for (int m = 0; m < 4; m++) o[m] += z * s[((size_t)B * sw + A) * 4 + m]; } }
+            uint8_t *e = d + ((size_t)y * W + x) * 4; float g = cv / (nx * ny), i = 1 - o[3] * g / 255; for (int m = 0; m < 4; m++) { float z = o[m] * g + e[m] * i + .5f; e[m] = z > 255 ? 255 : z; } } } return JS_UNDEFINED; }
+static JSValue js_stain(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // stain(dst, w, h, x, y, alpha, aw, ah, r, g, b, a, sigma): coverage in one colour, blurred for shadows
+    size_t l, al; uint8_t *d = bytes_of(c, v[0], &l), *a = bytes_of(c, v[5], &al); int W = NUM(1), H = NUM(2), x0 = NUM(3), y0 = NUM(4), w = NUM(6), h = NUM(7); float col[4] = {NUM(8), NUM(9), NUM(10), NUM(11)}; double sg = NUM(12); if (!d || !a || al < (size_t)w * h) return JS_UNDEFINED; uint8_t *own = NULL;
+    if (sg > .3) { int m = ceil(sg * 3); own = calloc((size_t)(w + 2 * m) * (h + 2 * m), 1); for (int y = 0; y < h; y++) memcpy(own + (size_t)(y + m) * (w + 2 * m) + m, a + (size_t)y * w, w); w += 2 * m; h += 2 * m; x0 -= m; y0 -= m; blur_alpha(own, w, h, sg); a = own; }
+    for (int y = 0; y < h; y++) { int Y = y0 + y; if (Y < 0 || Y >= H) continue; for (int x = 0; x < w; x++) { int X = x0 + x, g = a[(size_t)y * w + x]; if (g && X >= 0 && X < W) over(d + ((size_t)Y * W + X) * 4, col, g / 255.f); } } free(own); return JS_UNDEFINED; }
+static JSValue js_alpha(JSContext *c, JSValueConst t, int n, JSValueConst *v) { size_t l; uint8_t *d = bytes_of(c, v[0], &l); uint8_t *o = malloc(l / 4 + 1); for (size_t i = 0; i < l / 4; i++) o[i] = d[i * 4 + 3]; JSValue r = JS_NewArrayBufferCopy(c, o, l / 4); free(o); return r; }   // alpha(pixels) -> coverage
+static JSValue js_tone(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // tone(pixels, 12 floats): CSS colour filters, rows of r g b offset, on premultiplied pixels
+    size_t l, k; uint8_t *d = bytes_of(c, v[0], &l); float *m = (float *)bytes_of(c, v[1], &k); if (!d || !m || k < 48) return JS_UNDEFINED; for (size_t i = 0; i + 3 < l; i += 4) { float r = d[i], g = d[i + 1], b = d[i + 2], a = d[i + 3]; if (!a) continue; for (int j = 0; j < 3; j++) { float x = m[j * 4] * r + m[j * 4 + 1] * g + m[j * 4 + 2] * b + m[j * 4 + 3] * a; d[i + j] = x < 0 ? 0 : x > a ? a : x + .5f; } } return JS_UNDEFINED; }
+static int H; static JSValue js_texture(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // texture(0 | number, w, h, premultiplied pixels) or texture(0 | number, 0, 0, picture) -> number
+    int x = NUM(0), w = NUM(1), h = NUM(2); const uint8_t *p; if (!x) x = gfx_tex_new(); size_t l; if (w) p = bytes_of(c, v[3], &l); else { bool was = unpack_premul; unpack_premul = true; p = source(c, v[3], &w, &h); unpack_premul = was; } if (p && w > 0 && h > 0) { gfx_tex_image(x, w, h, p); gfx_tex_filter(x, true); } return JS_NewInt32(c, x); }
+static JSValue js_quad(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // quad(texture, matrix of 6, x, y, w, h, u0, v0, u1, v1, alpha, blend, clip | null): in 1920 x 1080; blend 0 over, 1 add, 2 screen, 3 multiply
+    size_t l; float *m = (float *)bytes_of(c, v[1], &l), *k = JS_IsObject(v[12]) ? (float *)bytes_of(c, v[12], &l) : NULL; float x = NUM(2), y = NUM(3), w = NUM(4), h = NUM(5), u0 = NUM(6), v0 = NUM(7), u1 = NUM(8), v1 = NUM(9), a = NUM(10); int b = NUM(11); if (!m || a <= 0) return JS_UNDEFINED;
+    GfxUniforms u = {.sampleBounds = {0, 0, 1, 1}, .view = {1920, 1080}, .texel = {1, 1}, .sigma = 1, .indexDiv = 1, .ramp = -1, .pulsePixel = -1, .heatBounds = {0, 1}}; GfxState s = {.src = b == 3 ? 0x306 : 1, .dst = b == 1 ? 1 : b == 2 ? 0x301 : 0x303};
+    if (k) { s.scissor = true; float f = H / 1080.f; s.sx = floorf(k[0] * f + .5f); s.sy = floorf(k[1] * f + .5f); s.sw = floorf(k[2] * f + .5f) - s.sx; s.sh = floorf(k[3] * f + .5f) - s.sy; if (s.sx < 0) { s.sw += s.sx; s.sx = 0; } if (s.sy < 0) { s.sh += s.sy; s.sy = 0; } if (s.sw <= 0 || s.sh <= 0) return JS_UNDEFINED; }
+    float q[6 * GFX_FLOATS]; static const int at[6] = {0, 1, 2, 2, 1, 3}; for (int i = 0; i < 6; i++) { int e = at[i]; float X = x + (e & 1 ? w : 0), Y = y + (e >> 1 ? h : 0), *o = q + i * GFX_FLOATS; o[0] = m[0] * X + m[2] * Y + m[4]; o[1] = m[1] * X + m[3] * Y + m[5]; o[2] = e & 1 ? u1 : u0; o[3] = e >> 1 ? v1 : v0; o[4] = o[5] = o[6] = 1; o[7] = a; o[8] = o[9] = o[10] = o[11] = 0; }
+    gfx_draw(&u, &s, NUM(0), 0, q, 6); return JS_UNDEFINED; }
+
+// ---- the stages drawn in software (stage.h, js/stages.js) ----
+#define ARG(T, i, n) ((T *)(JS_IsObject(v[i]) ? bytes_of(c, v[i], &(n)) : NULL))
+static Pix pix_of(JSContext *c, JSValueConst v) { size_t l = 0; uint16_t *p = (uint16_t *)bytes_of(c, v, &l); return (Pix){p, p ? l / 2 : 0}; }
+static JSValue js_sprite(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // sprite(0 plain, 1 additive, 2 glow, 3 shadow; x, y, w, h, pack | values, coverage, palette, x * 4096, y * 4096, scale, flip, pixels, right edge, rows[, width of a row: 320])
+    SW = n > 15 && JS_IsNumber(v[15]) ? NUM(15) : 320; size_t a, b, p; int kind = NUM(0); Sprite f = {NUM(1), NUM(2), NUM(3), NUM(4)}; const uint8_t *q = ARG(uint8_t, 5, a); f.coverage = ARG(uint8_t, 6, b); const uint16_t *pal = ARG(uint16_t, 7, p); double x = NUM(8), y = NUM(9); int64_t s = NUM(10); Pix px = pix_of(c, v[12]); if (!q || !px.p || f.w <= 0 || f.h <= 0) return JS_UNDEFINED; f.pack = f.values = q; int pn = pal ? p / 2 : 0;
+    if (kind == 1 && (a < (size_t)(f.w + 2) * f.h || b < (size_t)(f.w + 2) * f.h)) return JS_UNDEFINED; if (kind == 2) sprite_glow(&f, pal, pn, x, y, s, px); else if (kind == 3) sprite_shadow(&f, NUM(14), x, y, s, px); else sprite_draw(&f, pal, pn, x, y, s, JS_ToBool(c, v[11]), px, kind == 1, NUM(13)); return JS_UNDEFINED; }
+static JSValue js_stage2(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // stage2(vertices, edges, faces, planes, bsp, textures, texels, columns, pixels, x, y, z, sin, cos[, width: 320])
+    SW = K2.w = n > 14 && JS_IsNumber(v[14]) ? NUM(14) : 320; if (SW < 320 || SW > 1024) return JS_ThrowRangeError(c, "stage2: width"); size_t a, b, f, p, s, x; K2.verts = ARG(int32_t, 0, a); K2.edges = ARG(int32_t, 1, b); K2.faces = ARG(int32_t, 2, f); K2.planes = ARG(int64_t, 3, p); K2.bsp = ARG(int32_t, 4, s); K2.tex = ARG(int32_t, 5, x); K2.texels = ARG(uint16_t, 6, x); K2.cols = ARG(int32_t, 7, x); K2.px = pix_of(c, v[8]);
+    K2.nv = a / 12; K2.ne = b / 8; K2.nf = f / 128; K2.nb = s / 16; K2.n = K2.at = 0; if (x < (size_t)(SW + 2) * 12 || K2.px.n < (int64_t)SW * SH || K2.nv > MAX_V || K2.ne > MAX_E || K2.nf > MAX_F) return JS_ThrowTypeError(c, "stage too large"); for (int i = 0; i < 3; i++) K2.pos[i] = NUM(9 + i); K2.sin = NUM(12); K2.cos = NUM(13); stage2_begin(); return JS_UNDEFINED; }
+static JSValue js_stage2_run(JSContext *c, JSValueConst t, int n, JSValueConst *v) { SW = K2.w; return JS_NewInt32(c, stage2_run()); }
+static JSValue js_sky_tiles(JSContext *c, JSValueConst t, int n, JSValueConst *v) { SW = n > 3 && JS_IsNumber(v[3]) ? NUM(3) : 320; sky2_tiles(pix_of(c, v[0]), pix_of(c, v[1]), NUM(2)); return JS_UNDEFINED; }
+static JSValue js_sky_rows(JSContext *c, JSValueConst t, int n, JSValueConst *v) { SW = n > 7 && JS_IsNumber(v[7]) ? NUM(7) : 320; sky2_rows(pix_of(c, v[0]), pix_of(c, v[1]), NUM(2), NUM(3), NUM(4), NUM(5), NUM(6)); return JS_UNDEFINED; }
+static JSValue js_project1(JSContext *c, JSValueConst t, int n, JSValueConst *v) { SW = 320; size_t a, b, o; Cam1 *k = ARG(Cam1, 0, a); float *p = ARG(float, 1, b); int32_t *q = ARG(int32_t, 2, o); if (k && p && q && a >= sizeof *k) project1(k, p, (b < o ? b : o) / 12, q); return JS_UNDEFINED; }   // project1(camera, points, out)
+static JSValue js_stage1(JSContext *c, JSValueConst t, int n, JSValueConst *v) { SW = K1.w = n > 9 && JS_IsNumber(v[9]) ? NUM(9) : 320; if (SW < 320 || SW > 1024) return JS_ThrowRangeError(c, "stage1: width");   // stage1(made, x, y, z, vertices, order, pixels, fighters' depth, ramp offset)
+    size_t l, e, r; void *p[14]; static const char *names[14] = {"nodes", "np", "kids", "groups", "gp", "gfaces", "faces", "texels", "texat", "ramps", "bounds", "refs", "roots", NULL}; for (int i = 0; names[i]; i++) { JSValue o = JS_GetPropertyStr(c, v[0], names[i]); p[i] = bytes_of(c, o, i == 11 ? &e : i == 12 ? &r : &l); JS_FreeValue(c, o); if (!p[i]) return JS_ThrowTypeError(c, "stage1: %s", names[i]); }
+    K1.nodes = p[0]; K1.np = p[1]; K1.kids = p[2]; K1.groups = p[3]; K1.gp = p[4]; K1.gfaces = p[5]; K1.faces = p[6]; K1.texels = p[7]; K1.texat = p[8]; K1.ramps = p[9]; K1.bounds = p[10]; K1.refs = p[11]; K1.roots = p[12]; K1.ne = e / 4; K1.nr = r / 4; if (K1.ne > (int)sizeof K1.seen) return JS_ThrowTypeError(c, "stage too large");
+    for (int i = 0; i < 3; i++) K1.pos[i] = NUM(1 + i); K1.v = ARG(int32_t, 4, l); K1.nv = l / 12; K1.order = ARG(int32_t, 5, l); Pix px = pix_of(c, v[6]); K1.px = px.p; K1.actor = NUM(7); K1.offset = NUM(8); K1.n = K1.at = 0; if (px.n < SW * SH || !K1.v) return JS_ThrowTypeError(c, "stage1: pixels"); stage1_begin(); return JS_UNDEFINED; }
+static JSValue js_stage1_run(JSContext *c, JSValueConst t, int n, JSValueConst *v) { SW = K1.w; return JS_NewInt32(c, stage1_run()); }
+static JSValue js_sky_layer(JSContext *c, JSValueConst t, int n, JSValueConst *v) { SW = n > 7 && JS_IsNumber(v[7]) ? NUM(7) : 320; sky1_layer(pix_of(c, v[0]), pix_of(c, v[1]), NUM(2), NUM(3), NUM(4), NUM(5), NUM(6)); return JS_UNDEFINED; }
+static JSValue js_sky_patch(JSContext *c, JSValueConst t, int n, JSValueConst *v) { Pix a = pix_of(c, v[0]), p = pix_of(c, v[2]); int64_t at = NUM(1); int W = n > 3 && JS_IsNumber(v[3]) ? NUM(3) : 320, ex = (W - 320) >> 1; for (int y = 0; y < 39; y++) for (int x = 0; x < 58; x++) { int i = y * 6 * W + ex + 15 + x * 5; pput(a, at + y * 964 + x, ((pget(p, i + 2) & 0x7bde) >> 1) + ((pget(p, i) & 0x7bde) >> 1)); } return JS_UNDEFINED; }
+static JSValue js_tint(JSContext *c, JSValueConst t, int n, JSValueConst *v) { Pix p = pix_of(c, v[0]); uint64_t k = (uint64_t)(uint16_t)NUM(1) * 0x1000100010001ull; for (int64_t i = 0; i + 3 < p.n; i += 4) put4(p, i, add5x4(get4(p, i), k)); return JS_UNDEFINED; }
+static JSValue js_cloud(JSContext *c, JSValueConst t, int n, JSValueConst *v) { SW = 320;   // cloud(pixels, source, first row, first column, columns, height, width, place of row 0 column 0, step back per row, skip empty): four pixels at a time, with the arcade's carries
+    Pix p = pix_of(c, v[0]), s = pix_of(c, v[1]); int y0 = NUM(2), x0 = NUM(3), x1 = NUM(4), h = NUM(5), w = NUM(6), back = NUM(8), stride = n > 9 ? NUM(9) : 320; int64_t at = NUM(7); for (int y = y0; y < h; y++) for (int x = x0; x < x1; x += 4) { int b = (y - y0) * back; uint64_t k = get4(s, (int64_t)y * w + x - b); if (k) { int64_t d = at + (int64_t)y * stride + x - b; put4(p, d, add5x4(get4(p, d), k)); } } return JS_UNDEFINED; }
+static JSValue js_panorama(JSContext *c, JSValueConst t, int n, JSValueConst *v) { SW = 320; size_t l; uint8_t *g = ARG(uint8_t, 1, l); Pix o = pix_of(c, v[4]); if (g && l >= 8 && o.n >= SW * SH) panorama2(pix_of(c, v[0]), g, NUM(2), (int32_t)(int64_t)NUM(3), o.p); return JS_UNDEFINED; }
+static JSValue js_overlay(JSContext *c, JSValueConst t, int n, JSValueConst *v) { SW = 320; Pix a = pix_of(c, v[0]), b = pix_of(c, v[1]), o = pix_of(c, v[2]); size_t l; uint8_t *al = ARG(uint8_t, 3, l); for (int64_t i = 0; i < a.n && i < b.n && i < o.n && i < (int64_t)l; i++) if (a.p[i] != 0x8000) { o.p[i] = b.p[i]; al[i] = a.p[i] == b.p[i] ? 255 : 128; } return JS_UNDEFINED; }
+static JSValue js_canyon_wide(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // canyonWide(pixels, image, sky, descriptor (Int32Array, shaken), pan, scroll, width, EX)
+    size_t l; int32_t *d = ARG(int32_t, 3, l); int W = NUM(6); if (d && l >= 68 && W >= 320 && W <= 1920) canyon_wide(pix_of(c, v[0]), pix_of(c, v[1]), pix_of(c, v[2]), d, NUM(4), NUM(5), W, NUM(7)); return JS_UNDEFINED; }
+static JSValue js_canyon(JSContext *c, JSValueConst t, int n, JSValueConst *v) { SW = 320; size_t l; int32_t *d = ARG(int32_t, 2, l); if (d && l >= 72) canyon1(pix_of(c, v[0]), pix_of(c, v[1]), d, NUM(3), NUM(4)); return JS_UNDEFINED; }
+static JSValue js_quad_verts(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // quadVerts(data, number, x, y, w, h, u0, v0, u1, v1, shear at the top, at the bottom, tint | null: white, flash | null: none): gl.js draw()'s six corners
+    size_t l; float *d = ARG(float, 0, l), k[8]; int at = NUM(1) * 72; if (!d || at < 0 || (size_t)(at + 72) * 4 > l) return JS_UNDEFINED; double x = NUM(2), y = NUM(3), w = NUM(4), h = NUM(5), a = NUM(10), b = NUM(11); float u[2] = {NUM(6), NUM(8)}, z[2] = {NUM(7), NUM(9)};
+    for (int j = 0; j < 2; j++) if (JS_IsNull(v[12 + j])) for (int i = 0; i < 4; i++) k[j * 4 + i] = !j; else for (int i = 0; i < 4; i++) { JSValue e = JS_GetPropertyUint32(c, v[12 + j], i); double q = NAN; JS_ToFloat64(c, &q, e); JS_FreeValue(c, e); k[j * 4 + i] = q; }
+    float px[4] = {x + a, x + w + a, x + b, x + w + b}, py[4] = {y, y, y + h, y + h}; static const int o[6] = {0, 1, 2, 1, 3, 2}; d += at; for (int i = 0; i < 6; i++, d += 12) { int e = o[i]; d[0] = px[e]; d[1] = py[e]; d[2] = u[e & 1]; d[3] = z[e >> 1]; memcpy(d + 4, k, 32); } return JS_UNDEFINED; }
+static JSValue js_sky_plan(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // skyPlan(commands, literals, sky, animated, plan, count, time, out): planRender of native-sky.js
+    size_t cl, pl; int32_t *q = ARG(int32_t, 0, cl), *plan = ARG(int32_t, 4, pl); Pix lit = pix_of(c, v[1]), sky = pix_of(c, v[2]), an = pix_of(c, v[3]), o = pix_of(c, v[7]); int count = NUM(5); double time = NUM(6); if (!q || !plan || !o.p) return JS_UNDEFINED; if (count > (int)(pl / 4)) count = pl / 4; memset(o.p, 0, o.n * 2);
+    double m = fmod(fmod(trunc(time), 196) + 196, 196); int64_t phase = (int64_t)floor(m / 4) * 40 * 324;
+    for (int p = 0; p < count; p++) { int64_t at = (int64_t)plan[p] * 5; if (at < 0 || at + 5 > (int64_t)(cl / 4)) continue; const int32_t *k = q + at; int kind = k[0], len = k[3]; int64_t d = k[1], s = k[2], e = k[4]; if (d < 0) continue; if (d + len > o.n) len = o.n - d; uint16_t *w = o.p + d;
+        if (kind == 0) { s += e != 2147483647 ? (int64_t)fmod(trunc(time * 16 / (double)(e + 110)), 320) : 0; for (int x = 0; x < len; x++) w[x] = pget(sky, s + x); } else if (kind == 1) for (int x = 0; x < len; x++) w[x] = pget(o, s + x); else if (kind == 2) for (int x = 0; x < len; x++) w[x] = (((pget(o, s + x) + 0x421) & 0x7bde) + (pget(o, s + x + 1) & 0x7bde)) >> 1;
+        else if (kind == 3) for (int x = 0; x < len; x++) w[x] = (pget(o, s) >> 1 & 0x3def) + (pget(o, e) >> 1 & 0x3def); else if (kind == 4) memset(w, 0, len > 0 ? len * 2 : 0); else if (kind == 5) for (int x = 0; x < len; x++) w[x] = pget(lit, s + x); else if (kind == 6) for (int x = 0; x < len; x++) w[x] = pget(an, phase + s + x); } return JS_UNDEFINED; }
+static int32_t varint(const uint8_t *b, size_t n, size_t *i) { uint32_t v = 0; int s = 0; uint8_t k; do { k = *i < n ? b[(*i)++] : 0; v |= (uint32_t)(k & 127) << (s & 31); s += 7; } while (k & 128); return (int32_t)(v >> 1 ^ -(v & 1)); }
+static JSValue js_plan_decode(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // planDecode(bytes, out, blocks | null, offsets | null) -> count: decodePlan of native-sky.js
+    size_t bl, ol, kl = 0, fl = 0; uint8_t *b = ARG(uint8_t, 0, bl), *k = ARG(uint8_t, 2, kl); int32_t *o = ARG(int32_t, 1, ol), *f = ARG(int32_t, 3, fl); if (!b || !o) return JS_NewInt32(c, 0); size_t m = 0, cap = ol / 4; int32_t was = 0; for (size_t i = 0; i < bl;) { was += varint(b, bl, &i); if (!k) { if (m < cap) o[m] = was; m++; continue; } if (!f || was < 0 || (size_t)was * 2 + 1 >= fl / 4) continue; size_t at = f[was * 2], end = at + f[was * 2 + 1]; int32_t id = 0; if (end > kl) end = kl; while (at < end) { id += varint(k, kl, &at); if (m < cap) o[m] = id; m++; } } return JS_NewInt32(c, m); }
+static JSValue js_beam_row(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // beamRow(pixels, y, left, right, colours): row of native-lamp-beam-ki2.js
+    Pix fb = pix_of(c, v[0]), col = pix_of(c, v[4]); int y = NUM(1); int32_t l = NUM(2), r = NUM(3); int64_t wide = (int64_t)r - l; if (y < 0 || y >= 240 || wide <= 0) return JS_UNDEFINED; uint32_t whole = (uint32_t)i32(wide) >> 16; if (!whole) return JS_UNDEFINED; int64_t st = 0x200000 / whole, u = 0; int a = l >> 16, b = r >> 16; if (a == b) return JS_UNDEFINED; if (l < 0) { if (b <= 0) return JS_UNDEFINED; while (a < 0) { a++; u += st; if (a == b) return JS_UNDEFINED; } } int end = r >= 0x1400000 ? 320 : b;
+    for (int x = a; x < end; x++, u += st) { int k = pget(col, (uint32_t)u >> 16); int64_t i = y * 320 + x; int p = pget(fb, i), q = (int16_t)p + (int16_t)k, ca = ((p ^ k) ^ q) & 0x8420; pput(fb, i, q | (ca - (ca >> 5))); } return JS_UNDEFINED; }
+static JSValue js_box(JSContext *c, JSValueConst t, int n, JSValueConst *v) { Pix p = pix_of(c, v[0]); int b[4] = {320, 240, -1, -1}; for (int64_t i = 0; i < p.n && i < 76800; i++) if (p.p[i]) { int x = i % 320, y = i / 320; if (x < b[0]) b[0] = x; if (x > b[2]) b[2] = x; if (y < b[1]) b[1] = y; if (y > b[3]) b[3] = y; } JSValue r = JS_NewArray(c); for (int i = 0; i < 4; i++) JS_SetPropertyUint32(c, r, i, JS_NewInt32(c, b[i])); return r; }   // box(pixels) -> [x0, y0, x1, y1] of what is not black
+static JSValue js_box_pixels(JSContext *c, JSValueConst t, int n, JSValueConst *v) { Pix p = pix_of(c, v[0]); size_t l; uint8_t *d = ARG(uint8_t, 5, l); int bx = NUM(1), by = NUM(2), w = NUM(3), h = NUM(4); if (d && l >= 307200) for (int y = 0; y < h && y < 240; y++) for (int x = 0; x < w && x < 320; x++) { unsigned k = pget(p, (by + y) * 320 + bx + x); uint8_t *o = d + (y * 320 + x) * 4; for (int j = 0; j < 3; j++) o[j] = lrint((k >> j * 5 & 31) * 255 / 31.0); o[3] = 255; } return JS_UNDEFINED; }   // boxPixels(pixels, x, y, w, h, rgba 320 wide)
+static JSValue js_used(JSContext *c, JSValueConst t, int n, JSValueConst *v) { size_t l; uint8_t *p = ARG(uint8_t, 0, l); JSValue r = JS_NewArray(c); int k = 0; for (size_t i = 0; p && i + 28 <= l; i += 28) { int q = p[i] & 127; if (q == 7 || (q >= 10 && q <= 16)) JS_SetPropertyUint32(c, r, k++, JS_NewInt32(c, i / 28)); } return r; }   // used(particle pool) -> slots in use
+// The collector walks every object (0.2 s on the PC in a fight, more on the Switch): boot.js runs it where nobody sees it, on
+// its own it only starts once the script holds GC_LIMIT (reference counting frees nearly everything without it).
+#define GC_LIMIT ((size_t)900 << 20)
+static JSValue js_gc(JSContext *c, JSValueConst t, int n, JSValueConst *v) { double a = now_ms(); JSRuntime *rt = JS_GetRuntime(c); JS_RunGC(rt); JS_SetGCThreshold(rt, GC_LIMIT); return JS_NewFloat64(c, now_ms() - a); }
+static JSValue js_springs(JSContext *c, JSValueConst t, int n, JSValueConst *v) { size_t l; float *m = ARG(float, 0, l); if (m && l >= 42 * 48) springs(m, NUM(1), NUM(2), NUM(3), JS_ToBool(c, v[4])); return JS_UNDEFINED; }   // springs(nodes, passes, dt, damping, flat)
+// Direct Stream art (js/render/direct-stream.js decodeFrame / decodeAdditive, the same checks in the same order):
+// artFrame(block, offset, palette rgb bytes, 0 palette frame | 1 additive) -> [x, y, w, h, rgba ArrayBuffer], or null
+// where the script would throw (not a frame, a bad row ...)
+static JSValue js_art_frame(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
+    size_t len, pl; const uint8_t *b = ARG(uint8_t, 0, len), *pal = ARG(uint8_t, 2, pl); int64_t off = NUM(1); int add = NUM(3);
+    if (!b || !pal || off < 0 || off + 8 > (int64_t)len || pl < (add ? 48 : 128) * 3) return JS_NULL;
+    int x = (int16_t)(b[off] | b[off + 1] << 8), y = (int16_t)(b[off + 2] | b[off + 3] << 8), w = b[off + 4] | b[off + 5] << 8, h = b[off + 6] | b[off + 7] << 8;
+    if (!(w >= 1 && w <= 400 && h >= 1 && h <= 320)) return JS_NULL;
+    int64_t p = off + 8, L = len; int W = add ? w : w + 2; uint8_t *rgba = calloc((size_t)W * h, 4), *idx = add ? NULL : calloc((size_t)W * h, 2), *al = idx ? idx + (size_t)W * h : NULL; if (!rgba || (!add && !idx)) { free(rgba); free(idx); return JS_NULL; }
+#define BAD do { free(rgba); free(idx); return JS_NULL; } while (0)
+    for (int row = 0; row < h; row++) {
+        if (p >= L) BAD; int64_t end = p + b[p];
+        if (add) {
+            if (b[p] < 1 || end > L) BAD; if (b[p] == 1) { p = end; continue; }
+            int64_t q = p + 1, cx = b[q++];
+            while (q < end) { int u = b[q++]; if (!u) { if (q >= end) BAD; cx += b[q++]; continue; }
+                int k = (u & 7) + 1; const uint8_t *col = pal + (16 + (u >> 3)) * 3;
+                for (int i = 0; i < k; i++) { if (!(cx + i >= 0 && cx + i < w)) BAD; uint8_t *o = rgba + ((int64_t)(h - 1 - row) * w + cx + i) * 4; o[0] = col[0]; o[1] = col[1]; o[2] = col[2]; o[3] = 255; }
+                cx += k; }
+        } else {
+            if (end > L || b[p] == 0) BAD; int64_t q = p + 1, cx = 1;
+            while (q < end) {
+                if (q + 3 > end) BAD; int fl = b[q], k = b[q + 2]; cx += b[q + 1];
+                if (q + 3 + k > end) BAD; if (cx < 1 || cx + k > w + 1) BAD;
+                for (int i = 0; i < k; i++) if (b[q + 3 + i] & 1) BAD;
+#define PUT(px, ci, a) do { int64_t X_ = (px); if (X_ >= 0 && X_ < W) { size_t o_ = (size_t)(h - 1 - row) * W + X_; idx[o_] = (ci); al[o_] = (a); } } while (0)
+                if (k) { int lb = (fl >> 1) & 3, rb = (fl >> 3) & 3; if (lb) PUT(cx - 1, b[q + 3] >> 1, lb); for (int i = 0; i < k; i++) PUT(cx + i, b[q + 3 + i] >> 1, 4); if (rb) PUT(cx + k, b[q + 3 + k - 1] >> 1, rb); }
+#undef PUT
+                cx += k; q += 3 + k;
+            }
+        }
+        p = end;
+    }
+#undef BAD
+    if (!add) for (size_t o = 0, m = (size_t)W * h; o < m; o++) if (al[o]) { const uint8_t *col = pal + idx[o] * 3; uint8_t *d = rgba + o * 4; d[0] = col[0]; d[1] = col[1]; d[2] = col[2]; d[3] = al[o] * 255 / 4; }
+    free(idx); JSValue r = JS_NewArray(c); JS_SetPropertyUint32(c, r, 0, JS_NewInt32(c, x)); JS_SetPropertyUint32(c, r, 1, JS_NewInt32(c, y)); JS_SetPropertyUint32(c, r, 2, JS_NewInt32(c, W)); JS_SetPropertyUint32(c, r, 3, JS_NewInt32(c, h));
+    JS_SetPropertyUint32(c, r, 4, JS_NewArrayBufferCopy(c, rgba, (size_t)W * h * 4)); free(rgba); return r; }
+static JSValue js_alpha555(JSContext *c, JSValueConst t, int n, JSValueConst *v) { size_t l; js_rgb555(c, t, 2, (JSValueConst[]){v[0], v[2]}); uint8_t *a = ARG(uint8_t, 1, l), *d = ARG(uint8_t, 2, l); if (a && d) for (size_t i = 0; i < l / 4; i++) d[i * 4 + 3] = a[i]; return JS_UNDEFINED; }   // alpha555(u16 pixels, alpha, rgba)
+
+// ---- canvas paths ----
+static JSValue js_path(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // path(points, starts (negative: closed, as ~start), w, h, even-odd, stroke width | 0, join, cap, dash Float32Array | null) -> {x, y, w, h, alpha} | null
+    size_t l, sl, dl = 0; float *p = (float *)bytes_of(c, v[0], &l); int32_t *s = (int32_t *)bytes_of(c, v[1], &sl); int total = l / 8, subs = sl / 4, W = NUM(2), H = NUM(3); bool eo = JS_ToBool(c, v[4]); float w = NUM(5); int join = NUM(6), cap = NUM(7); float *dash = JS_IsObject(v[8]) ? (float *)bytes_of(c, v[8], &dl) : NULL; int dn = dl / 4; if (!p || !s) return JS_NULL; Outline o = {.x0 = 1e9, .y0 = 1e9, .x1 = -1e9, .y1 = -1e9};
+    for (int i = 0; i < subs; i++) { bool closed = s[i] < 0; int a = closed ? ~s[i] : s[i], b = i + 1 < subs ? (s[i + 1] < 0 ? ~s[i + 1] : s[i + 1]) : total, k = b - a; const float *q = p + a * 2; if (k < 1) continue; if (w <= 0) { for (int j = 0; j < k; j++) { const float *e = q + (j + 1) % k * 2; outline_line(&o, q[j * 2], q[j * 2 + 1], e[0], e[1]); } continue; }
+        if (!dn) { stroke_line(&o, q, k, closed, w, join, cap); continue; } float *piece = malloc((k + 2) * 8 + 16); int m = 0, di = 0; float left = dash[0]; bool on = true; piece[0] = q[0]; piece[1] = q[1]; m = 1; int segs = closed ? k : k - 1; for (int j = 0; j < segs; j++) { float ax = q[j * 2], ay = q[j * 2 + 1], bx = q[(j + 1) % k * 2], by = q[(j + 1) % k * 2 + 1], L = hypotf(bx - ax, by - ay), at = 0; int guard = 0; while (L - at > left && guard++ < 20000) { at += left; float x = ax + (bx - ax) * at / L, y = ay + (by - ay) * at / L; if (on) { piece[m * 2] = x; piece[m * 2 + 1] = y; stroke_line(&o, piece, m + 1, false, w, join, cap); } on = !on; piece[0] = x; piece[1] = y; m = 1; di = (di + 1) % dn; left = fmaxf(dash[di], .01f); } left -= L - at; if (on) { piece[m * 2] = bx; piece[m * 2 + 1] = by; m++; } } if (on && m > 1) stroke_line(&o, piece, m, false, w, join, cap); free(piece); }
+    int x, y, aw, ah; uint8_t *a = outline_fill(&o, W, H, eo, &x, &y, &aw, &ah); free(o.e); if (!a) return JS_NULL; JSValue r = JS_NewObject(c); JS_SetPropertyStr(c, r, "x", JS_NewInt32(c, x)); JS_SetPropertyStr(c, r, "y", JS_NewInt32(c, y)); JS_SetPropertyStr(c, r, "w", JS_NewInt32(c, aw)); JS_SetPropertyStr(c, r, "h", JS_NewInt32(c, ah)); JS_SetPropertyStr(c, r, "alpha", JS_NewArrayBufferCopy(c, a, (size_t)aw * ah)); free(a); return r; }
+static JSValue js_pour(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // pour(pixels, w, h, x, y, alpha | null, aw, ah, paint (paint.h), opacity, op, clip coverage | null, blur): straight alpha canvas
+    size_t l, al = 0; uint8_t *d = bytes_of(c, v[0], &l), *a = JS_IsObject(v[5]) ? bytes_of(c, v[5], &al) : NULL, *own = NULL; int W = NUM(1), H = NUM(2), x0 = NUM(3), y0 = NUM(4), w = NUM(6), h = NUM(7); float *p = (float *)bytes_of(c, v[8], &l); float op = NUM(9); int mode = NUM(10); uint8_t *clip = JS_IsObject(v[11]) ? bytes_of(c, v[11], &l) : NULL; float blur = NUM(12); if (!d || !p || (a && al < (size_t)w * h)) return JS_UNDEFINED;
+    if (a && blur > .3f) { int m = ceilf(blur * 3); own = calloc((size_t)(w + 2 * m) * (h + 2 * m), 1); for (int y = 0; y < h; y++) memcpy(own + (size_t)(y + m) * (w + 2 * m) + m, a + (size_t)y * w, w); w += 2 * m; h += 2 * m; x0 -= m; y0 -= m; blur_alpha(own, w, h, blur); a = own; }
+    int kind = p[0], sn = p[6]; const float *st = p + 7; float lx = p[4] - p[2], ly = p[5] - p[3], ll = lx * lx + ly * ly, cc[4]; memcpy(cc, st + 1, 16); bool whole = mode == SRC_IN || mode == DST_IN || mode == COPY; static float table[257][4]; if (kind) for (int i = 0; i <= 256; i++) stops_at(st, sn, i / 256.f, table[i]);
+    int ya = whole ? 0 : y0 < 0 ? 0 : y0, yb = whole ? H : y0 + h > H ? H : y0 + h, xa = whole ? 0 : x0 < 0 ? 0 : x0, xb = whole ? W : x0 + w > W ? W : x0 + w;
+    for (int y = ya; y < yb; y++) { uint8_t *e = d + ((size_t)y * W + xa) * 4; for (int x = xa; x < xb; x++, e += 4) { int ax = x - x0, ay = y - y0, k = ax < 0 || ay < 0 || ax >= w || ay >= h ? 0 : a ? a[(size_t)ay * w + ax] : 255; if (clip) k = k * clip[(size_t)y * W + x] / 255; if (!k && (!whole || (clip && !clip[(size_t)y * W + x]))) continue;
+            const float *q = cc; if (kind) { float X = x + .5f, Y = y + .5f, u = kind == 1 ? (ll > 0 ? ((X - p[2]) * lx + (Y - p[3]) * ly) / ll : 0) : hypotf((X - p[2]) / fmaxf(p[4], .01f), (Y - p[3]) / fmaxf(p[5], .01f)); q = table[u <= 0 ? 0 : u >= 1 ? 256 : (int)(u * 256)]; } float z = q[3] * op * k; mixpx(mode, e, q[0], q[1], q[2], (int)(z + .5f)); } }
+    free(own); return JS_UNDEFINED; }
+static JSValue js_clip(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // clip(coverage of the whole canvas, w, h, x, y, alpha | null, aw, ah): keeps what both have
+    size_t l; uint8_t *d = bytes_of(c, v[0], &l), *a = JS_IsObject(v[5]) ? bytes_of(c, v[5], &l) : NULL; int W = NUM(1), H = NUM(2), x0 = NUM(3), y0 = NUM(4), w = NUM(6), h = NUM(7); if (d) for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { int ax = x - x0, ay = y - y0; size_t i = (size_t)y * W + x; d[i] = a && ax >= 0 && ay >= 0 && ax < w && ay < h ? d[i] * a[(size_t)ay * w + ax] / 255 : 0; } return JS_UNDEFINED; }
+static JSValue js_fire(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // fire(cells, w, h, cool, palette as RGBA bytes, pixels): one step of the title's fire (title-fx.js stepFire)
+    size_t l, pl, dl; uint8_t *f = bytes_of(c, v[0], &l), *pal = bytes_of(c, v[4], &pl), *d = bytes_of(c, v[5], &dl); int w = NUM(1), h = NUM(2); uint32_t cool = NUM(3) * 65536; if (!f || !pal || !d || l < (size_t)w * h || dl < (size_t)w * h * 4) return JS_UNDEFINED; static uint32_t s = 2463534242u;
+    memset(f + (size_t)(h - 1) * w, 45, w); for (int y = 1; y < h; y++) for (int x = 0; x < w; x++) { int src = y * w + x, q = f[src]; if (!q) { f[src - w] = 0; continue; } s ^= s << 13; s ^= s >> 17; s ^= s << 5; int r = (s >> 16) * 3 >> 16, to = src - w - r + 1, z = q - (r & 1) - ((s & 0xFFFF) < cool); f[to < 0 ? 0 : to] = z < 0 ? 0 : z; }
+    for (int i = 0; i < w * h; i++) if ((size_t)f[i] * 4 + 4 <= pl) memcpy(d + i * 4, pal + f[i] * 4, 4); return JS_UNDEFINED; }
+// ---- KI2's skies (js/render/native-sky.js) ----
+static JSValue js_base64(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // base64(text) -> ArrayBuffer
+    size_t l, k = 0; const char *s = JS_ToCStringLen(c, &l, v[0]); if (!s) return JS_EXCEPTION; static int8_t tab[256]; if (!tab['A']) { memset(tab, -1, 256); const char *a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; for (int i = 0; i < 64; i++) tab[(uint8_t)a[i]] = i; } uint8_t *o = malloc(l / 4 * 3 + 4); uint32_t w = 0; int b = 0; for (size_t i = 0; i < l; i++) { int x = tab[(uint8_t)s[i]]; if (x < 0) continue; w = w << 6 | x; if ((b += 6) >= 8) { b -= 8; o[k++] = w >> b; } } JS_FreeCString(c, s); JSValue r = JS_NewArrayBufferCopy(c, o, k); free(o); return r; }
+typedef struct { const int32_t *nodes; const uint16_t *sky, *anim; size_t sky_n, anim_n, count; uint16_t *values; uint32_t *marks, epoch; double time; size_t phase; } Sky;
+static uint32_t sky_color(Sky *k, int32_t i) { if (i < 0) return (uint32_t)(-(int64_t)i - 1); if ((size_t)i >= k->count) return 0; if (k->marks[i] == k->epoch) return k->values[i]; const int32_t *q = k->nodes + (size_t)i * 3; int32_t a = q[1], b = q[2]; uint32_t r;
+    if (q[0] == 4) { size_t at = k->phase + a; r = at < k->anim_n ? k->anim[at] : 0; } else if (q[0] == 0) { double at = a + fmod(trunc(k->time * 16 / ((double)b + 110)), 320); r = at >= 0 && at < k->sky_n ? k->sky[(size_t)at] : 0; } else if (q[0] == 2) r = (((sky_color(k, a) + 0x421) & 0x7BDE) + (sky_color(k, b) & 0x7BDE)) >> 1; else r = (sky_color(k, a) >> 1 & 0x3DEF) + (sky_color(k, b) >> 1 & 0x3DEF);
+    k->marks[i] = k->epoch; return k->values[i] = r; }
+static JSValue js_sky(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // sky(base, sky, nodes, spans, time, out, values, animated | null, period, marks, epoch): expressionRender
+    size_t bl, sl, nl, pl, ol, vl, al = 0, ml; const uint8_t *base = bytes_of(c, v[0], &bl); Sky k = {.sky = (void *)bytes_of(c, v[1], &sl), .nodes = (void *)bytes_of(c, v[2], &nl)}; const int32_t *sp = (void *)bytes_of(c, v[3], &pl); k.time = NUM(4); uint16_t *out = (void *)bytes_of(c, v[5], &ol); k.values = (void *)bytes_of(c, v[6], &vl); if (JS_IsObject(v[7])) k.anim = (void *)bytes_of(c, v[7], &al); double per = NUM(8); k.marks = (void *)bytes_of(c, v[9], &ml); k.epoch = NUM(10); if (!base || !out || !sp || bl > ol) return JS_ThrowTypeError(c, "sky");
+    k.sky_n = sl / 2; k.anim_n = al / 2; k.count = nl / 12; if (vl / 2 < k.count) k.count = vl / 2; if (ml / 4 < k.count) k.count = ml / 4; k.phase = (size_t)floor(fmod(fmod(k.time, per) + per, per) / 2) * 128 * 324; memcpy(out, base, bl); size_t on = ol / 2; for (size_t i = 0; i + 2 < pl / 4; i += 3) for (int j = 0; j < sp[i + 1]; j++) { size_t at = (size_t)sp[i] + j; if (at < on) out[at] = sky_color(&k, sp[i + 2] + j); } return JS_UNDEFINED; }
+static JSValue js_cut(JSContext *c, JSValueConst t, int n, JSValueConst *v) { size_t l; uint8_t *s = bytes_of(c, v[0], &l); int W = NUM(1), x = NUM(2), y = NUM(3), w = NUM(4), h = NUM(5); uint8_t *o = malloc((size_t)w * h + 1); for (int j = 0; j < h; j++) memcpy(o + (size_t)j * w, s + (size_t)(y + j) * W + x, w); JSValue r = JS_NewArrayBufferCopy(c, o, (size_t)w * h); free(o); return r; }   // cut(coverage, width, x, y, w, h)
+static JSValue js_layer(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // layer(pixels, w, h, from (same size), clip | null, op): one canvas over another
+    size_t l; uint8_t *d = bytes_of(c, v[0], &l), *s = bytes_of(c, v[3], &l), *k = JS_IsObject(v[4]) ? bytes_of(c, v[4], &l) : NULL; size_t N = (size_t)NUM(1) * (size_t)NUM(2); int op = NUM(5); bool whole = op == SRC_IN || op == DST_IN || op == COPY; if (d && s) for (size_t i = 0; i < N; i++) { int a = s[i * 4 + 3]; if (k) { if (!k[i]) continue; a = a * k[i] / 255; } if (a || whole) mixpx(op, d + i * 4, s[i * 4], s[i * 4 + 1], s[i * 4 + 2], a); } return JS_UNDEFINED; }
+static JSValue js_blur(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // blur(straight alpha pixels, w, h, sigma), in place
+    size_t l; uint8_t *d = bytes_of(c, v[0], &l); int W = NUM(1), H = NUM(2); size_t N = (size_t)W * H; if (!d || l < N * 4) return JS_UNDEFINED; uint8_t *ch = malloc(N * 4); for (size_t i = 0; i < N; i++) { int a = d[i * 4 + 3]; for (int j = 0; j < 3; j++) ch[N * j + i] = d[i * 4 + j] * a / 255; ch[N * 3 + i] = a; } for (int j = 0; j < 4; j++) blur_alpha(ch + N * j, W, H, NUM(3)); for (size_t i = 0; i < N; i++) { int a = ch[N * 3 + i]; for (int j = 0; j < 3; j++) { int x = a ? ch[N * j + i] * 255 / a : 0; d[i * 4 + j] = x > 255 ? 255 : x; } d[i * 4 + 3] = a; } free(ch); return JS_UNDEFINED; }
+static JSValue js_warp(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // warp(pixels, w, h, op, alpha, source pixels, sw, sh, matrix from canvas to source pixels (6), sx0, sy0, sx1, sy1): turned pictures
+    size_t l; uint8_t *d = bytes_of(c, v[0], &l), *s = bytes_of(c, v[5], &l); int W = NUM(1), H = NUM(2), op = NUM(3), sw = NUM(6), sh = NUM(7); float al = NUM(4), *m = (float *)bytes_of(c, v[8], &l), x0 = NUM(9), y0 = NUM(10), x1 = NUM(11), y1 = NUM(12); if (!d || !s || !m) return JS_UNDEFINED; for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { float X = x + .5f, Y = y + .5f, u = m[0] * X + m[2] * Y + m[4], w = m[1] * X + m[3] * Y + m[5]; if (u < x0 || w < y0 || u >= x1 || w >= y1) continue; u -= .5f; w -= .5f; int a = floorf(u), b = floorf(w); float fx = u - a, fy = w - b, o[4] = {0}; for (int e = 0; e < 4; e++) { int A = a + (e & 1), B = b + (e >> 1); A = A < 0 ? 0 : A >= sw ? sw - 1 : A; B = B < 0 ? 0 : B >= sh ? sh - 1 : B; uint8_t *q = s + ((size_t)B * sw + A) * 4; float k = ((e & 1) ? fx : 1 - fx) * ((e >> 1) ? fy : 1 - fy) * q[3]; o[0] += q[0] * k; o[1] += q[1] * k; o[2] += q[2] * k; o[3] += k; } if (o[3] > .5f) mixpx(op, d + ((size_t)y * W + x) * 4, o[0] / o[3], o[1] / o[3], o[2] / o[3], o[3] * al); } return JS_UNDEFINED; }
+
+// ---- the WebGL calls gl.js makes ----
+static GfxUniforms U; static GfxState S = {1, 0};
+static int unit, bound[2]; static bool scissor_on; static uint8_t *tmp; static size_t tmp_n;
+static float verts[4096 * 6 * GFX_FLOATS];
+static int W = 1280, H = 720;
+#define I(i) ({ int x_ = 0; JS_ToInt32(c, &x_, v[i]); x_; })
+#define F(i) ({ double x_ = 0; JS_ToFloat64(c, &x_, v[i]); (float)x_; })
+#define GLF(name) static JSValue name(JSContext *c, JSValueConst t, int n, JSValueConst *v)
+static const struct { const char *name; int at; } locs[] = {
+#define L(n, f) {n, offsetof(GfxUniforms, f)}
+    L("uSampleBounds", sampleBounds), L("uOrRect", orRect), L("uHeat", heat), L("uHeatBounds", heatBounds), L("uView", view), L("uTexel", texel), L("uSigma", sigma), L("uIndexDiv", indexDiv),
+    L("uMetalTime", metalTime), L("uRamp", ramp), L("uRampFade", rampFade), L("uIndexAlpha", indexAlpha), L("uFilter", filter), L("uPulsePixel", pulsePixel), L("uOrMask", orMask), L("uArt", art),
+    L("uAppearance", appearance), L("uRecolorN", recolorN), L("uRecolor", recolor), {"uRampTex", -1}};
+GLF(g_loc) { const char *s = JS_ToCString(c, v[1]); JSValue r = JS_NULL; for (size_t i = 0; i < sizeof locs / sizeof *locs; i++) if (!strcmp(s, locs[i].name)) r = JS_NewInt32(c, locs[i].at); JS_FreeCString(c, s); return r; }
+#define AT(T) int at = I(0); if (at < 0) return JS_UNDEFINED; T *p = (T *)((char *)&U + at)
+GLF(g_u1i) { AT(int); p[0] = I(1); return JS_UNDEFINED; }
+GLF(g_u2i) { AT(int); p[0] = I(1); p[1] = I(2); return JS_UNDEFINED; }
+GLF(g_u1f) { AT(float); p[0] = F(1); return JS_UNDEFINED; }
+GLF(g_u2f) { AT(float); p[0] = F(1); p[1] = F(2); return JS_UNDEFINED; }
+GLF(g_u4f) { AT(float); for (int i = 0; i < 4; i++) p[i] = F(i + 1); return JS_UNDEFINED; }
+GLF(g_u4fv) { AT(float); size_t len; uint8_t *b = bytes_of(c, v[1], &len); if (b) memcpy(p, b, len > sizeof U.recolor ? sizeof U.recolor : len); return JS_UNDEFINED; }
+GLF(g_active) { unit = I(0) - 0x84C0; return JS_UNDEFINED; }
+GLF(g_bind) { bound[unit & 1] = JS_IsNull(v[1]) ? 0 : I(1); return JS_UNDEFINED; }
+GLF(g_newtex) { return JS_NewInt32(c, gfx_tex_new()); }
+GLF(g_deltex) { int x = I(0); if (x) gfx_tex_free(x); return JS_UNDEFINED; }
+GLF(g_store) { if (I(0) == 0x9241) unpack_premul = JS_ToBool(c, v[1]); return JS_UNDEFINED; }
+static const uint8_t *source(JSContext *c, JSValueConst o, int *w, int *h) {   // Bitmap, ImageData or a canvas / image of env.js (its .bitmap_)
+    Bitmap *b = JS_GetOpaque(o, bitmap_id); if (b) { *w = b->w; *h = b->h; return b->px; }
+    JSValue k = JS_GetPropertyStr(c, o, "bitmap_"); if (JS_IsObject(k)) { const uint8_t *r = source(c, k, w, h); JS_FreeValue(c, k); return r; } JS_FreeValue(c, k);
+    JSValue d = JS_GetPropertyStr(c, o, "data"), a = JS_GetPropertyStr(c, o, "width"), e = JS_GetPropertyStr(c, o, "height");
+    *w = *h = 0; JS_ToInt32(c, w, a); JS_ToInt32(c, h, e); size_t len = 0; const uint8_t *s = JS_IsObject(d) ? bytes_of(c, d, &len) : NULL; JS_FreeValue(c, d);
+    size_t need = 4L * *w * *h; if (!s || len < need) return NULL;
+    if (unpack_premul) { if (tmp_n < need) tmp = realloc(tmp, tmp_n = need); premultiply(tmp, s, need / 4); return tmp; } return s;
+}
+GLF(g_image) { int w, h; const uint8_t *p = NULL;
+    if (n >= 9) { w = I(3); h = I(4); } else { p = source(c, v[5], &w, &h); if (!p) return JS_ThrowTypeError(c, "texImage2D: no pixels (%dx%d)", w, h); }
+    gfx_tex_image(bound[unit], w, h, p); return JS_UNDEFINED; }
+GLF(g_sub) { int w, h; const uint8_t *p; if (n >= 9) { w = I(4); h = I(5); size_t len; p = bytes_of(c, v[8], &len); } else p = source(c, v[6], &w, &h);
+    if (!p) return JS_ThrowTypeError(c, "texSubImage2D: no pixels (%dx%d)", w, h); gfx_tex_sub(bound[unit], w, h, p); return JS_UNDEFINED; }
+GLF(g_param) { if (I(1) == 0x2800) gfx_tex_filter(bound[unit], I(2) != 0x2600); return JS_UNDEFINED; }
+GLF(g_copy) { gfx_tex_copy_screen(bound[unit]); return JS_UNDEFINED; }
+GLF(g_clear) { gfx_clear(); return JS_UNDEFINED; }
+GLF(g_enable) { if (I(0) == 0x0C11) S.scissor = true; return JS_UNDEFINED; }
+GLF(g_disable) { if (I(0) == 0x0C11) S.scissor = false; return JS_UNDEFINED; }
+GLF(g_scissor) { S.sx = I(0); S.sw = I(2); S.sh = I(3); S.sy = H - I(1) - S.sh; return JS_UNDEFINED; }
+GLF(g_blend) { S.src = I(0); S.dst = I(1); return JS_UNDEFINED; }
+GLF(g_equation) { S.subtract = I(0) == 0x800B; return JS_UNDEFINED; }
+GLF(g_data) { size_t len; uint8_t *b = bytes_of(c, v[2], &len); int count = I(4) * 4; if (b) memcpy(verts, b, count > (int)sizeof verts ? sizeof verts : count); return JS_UNDEFINED; }
+GLF(g_draw) { gfx_draw(&U, &S, bound[0], bound[1], verts, I(2)); return JS_UNDEFINED; }
+GLF(g_nop) { return JS_NewInt32(c, 1); }
+GLF(js_stats) { char b[300]; gfx_stats(b, sizeof b); return JS_NewString(c, b); }
+static const JSCFunctionListEntry gl_functions[] = {
+#define E(n, f, k) JS_CFUNC_DEF(n, k, f)
+    E("getUniformLocation", g_loc, 2), E("uniform1i", g_u1i, 2), E("uniform2i", g_u2i, 3), E("uniform1f", g_u1f, 2), E("uniform2f", g_u2f, 3), E("uniform4f", g_u4f, 5), E("uniform4fv", g_u4fv, 2),
+    E("activeTexture", g_active, 1), E("bindTexture", g_bind, 2), E("createTexture", g_newtex, 0), E("deleteTexture", g_deltex, 1), E("pixelStorei", g_store, 2), E("texImage2D", g_image, 6), E("texSubImage2D", g_sub, 7),
+    E("texParameteri", g_param, 3), E("copyTexSubImage2D", g_copy, 8), E("clear", g_clear, 1), E("enable", g_enable, 1), E("disable", g_disable, 1), E("scissor", g_scissor, 4), E("blendFunc", g_blend, 2),
+    E("blendEquation", g_equation, 1), E("blendEquationSeparate", g_equation, 2), E("bufferSubData", g_data, 5), E("drawArrays", g_draw, 3),
+    E("viewport", g_nop, 4), E("clearColor", g_nop, 4), E("useProgram", g_nop, 1), E("bindVertexArray", g_nop, 1), E("bindBuffer", g_nop, 2), E("bufferData", g_nop, 3), E("createBuffer", g_nop, 0), E("createVertexArray", g_nop, 0),
+    E("createShader", g_nop, 1), E("shaderSource", g_nop, 2), E("compileShader", g_nop, 1), E("getShaderParameter", g_nop, 2), E("createProgram", g_nop, 0), E("attachShader", g_nop, 2), E("linkProgram", g_nop, 1),
+    E("getProgramParameter", g_nop, 2), E("getAttribLocation", g_nop, 2), E("enableVertexAttribArray", g_nop, 1), E("vertexAttribPointer", g_nop, 6), E("deleteProgram", g_nop, 1), E("deleteShader", g_nop, 1)};
+
+// ---- gamepads: standard mapping by position (Switch B = button 0) ----
+static uint64_t pad_word; static float stick[4];
+GLF(js_pad) { JSValue a = JS_NewArray(c); JS_SetPropertyUint32(c, a, 0, JS_NewInt64(c, pad_word)); for (int i = 0; i < 4; i++) JS_SetPropertyUint32(c, a, i + 1, JS_NewFloat64(c, stick[i])); return a; }
+GLF(js_now) { return JS_NewFloat64(c, now_ms()); }
+GLF(js_print) { const char *s = JS_ToCString(c, v[0]); say("%s", s ? s : "?"); JS_FreeCString(c, s); return JS_UNDEFINED; }
+GLF(js_quit) { quit = true; return JS_UNDEFINED; }
+GLF(js_bitmaps) { return JS_NewInt64(c, bitmap_bytes); }
+static void report(JSContext *c, const char *where) { JSValue e = JS_GetException(c), k = JS_GetPropertyStr(c, e, "stack"); const char *m = JS_ToCString(c, e), *st = JS_ToCString(c, k);
+    say("ERROR in %s: %s\n%s", where, m ? m : "?", st ? st : ""); JS_FreeCString(c, m); JS_FreeCString(c, st); JS_FreeValue(c, k); JS_FreeValue(c, e); }
+// Compiled scripts (?noqbc: none): native/qbc.bin keeps each script's QuickJS bytecode, keyed by its name and the hash of the
+// exact source it ran (patches included), so a script compiles once per change and later starts only read it back. One
+// file, records appended ("KIQB" + version, then name hash, source hash, length, magic, bytes); a record cut short by a
+// power-off ends the file there. It starts over when the QuickJS version changes or it passes 256 MB.
+static FILE *qbc_f; static struct QbcRec { uint64_t name, src; long off; uint32_t len; bool used; } *qbc_ix; static int qbc_n, qbc_cap; static long qbc_end, qbc_indexed; static bool qbc_tried;
+static uint64_t fnv64(const void *d, size_t n, uint64_t x) { const uint8_t *q = d; for (size_t i = 0; i < n; i++) x = (x ^ q[i]) * 0x100000001b3ull; return x; }
+static uint32_t qbc_version(void) { const char *v = JS_GetVersion(); return (uint32_t)fnv64(v, strlen(v), 0xcbf29ce484222325ull ^ sizeof(void *) ^ 0x5354525031ull); }   // ^ 'STRP1': bytecode without its source text
+static void qbc_open(void) {
+    if (qbc_tried) return; qbc_tried = true; if (strstr(query, "noqbc")) return; char p[300]; full(p, sizeof p, "native/qbc.bin");
+    uint32_t want[2] = {0x4251494b, qbc_version()}, h[2]; FILE *f = fopen(p, "r+b"); long size = 0;
+    if (f) { fseek(f, 0, SEEK_END); size = ftell(f); rewind(f); if (size > (256l << 20) || fread(h, 4, 2, f) != 2 || memcmp(h, want, 8)) { fclose(f); f = NULL; } }
+    char ip[300]; full(ip, sizeof ip, "native/qbc.idx"); if (!f) { remove(ip); f = fopen(p, "w+b"); if (!f) return; fwrite(want, 4, 2, f); fflush(f); size = 8; }
+    long at = 8; struct { uint64_t name, src; uint32_t len, magic; } r;
+    // qbc.idx (written by qbc_tidy): the records up to a size, so only those appended since are read one by one; trusted when
+    // the file is at least that long and the last record it names is there as named
+    FILE *x = fopen(ip, "rb"); if (x) { struct { uint32_t magic, ver; int64_t end; uint32_t n, pad; } ih; struct QbcRec *l = NULL;
+        if (fread(&ih, sizeof ih, 1, x) == 1 && ih.magic == 0x5844494b && ih.ver == want[1] && ih.end <= size && ih.n > 0 && ih.n < 1000000 && (l = malloc(ih.n * sizeof *l)) && fread(l, sizeof *l, ih.n, x) == ih.n) {
+            const struct QbcRec *e = l + ih.n - 1; fseek(f, e->off - (long)sizeof r, SEEK_SET);
+            if (fread(&r, sizeof r, 1, f) == 1 && r.magic == 0x51425243 && r.name == e->name && r.src == e->src && r.len == e->len && e->off + (long)e->len == ih.end) { qbc_ix = l; l = NULL; qbc_n = qbc_cap = ih.n; for (int i = 0; i < qbc_n; i++) qbc_ix[i].used = false; at = qbc_indexed = ih.end; } }
+        free(l); fclose(x); }
+    while (at + (long)sizeof r <= size) { fseek(f, at, SEEK_SET); if (fread(&r, sizeof r, 1, f) != 1 || r.magic != 0x51425243 || at + (long)sizeof r + (long)r.len > size) break;
+        if (qbc_n == qbc_cap) qbc_ix = realloc(qbc_ix, (qbc_cap = qbc_cap ? qbc_cap * 2 : 512) * sizeof *qbc_ix);
+        qbc_ix[qbc_n++] = (struct QbcRec){r.name, r.src, at + (long)sizeof r, r.len}; at += sizeof r + r.len; }
+    qbc_end = at; qbc_f = f; }
+static uint8_t *qbc_get(uint64_t name, uint64_t src, size_t *len) {
+    for (int i = qbc_n - 1; i >= 0; i--) if (qbc_ix[i].name == name && qbc_ix[i].src == src) { qbc_ix[i].used = true; uint8_t *d = malloc(qbc_ix[i].len); fseek(qbc_f, qbc_ix[i].off, SEEK_SET);
+        if (fread(d, 1, qbc_ix[i].len, qbc_f) != qbc_ix[i].len) { free(d); return NULL; } *len = qbc_ix[i].len; return d; }
+    return NULL; }
+static void qbc_put(uint64_t name, uint64_t src, const uint8_t *d, size_t len) {
+    struct { uint64_t name, src; uint32_t len, magic; } r = {name, src, (uint32_t)len, 0x51425243}; fseek(qbc_f, qbc_end, SEEK_SET);
+    if (fwrite(&r, sizeof r, 1, qbc_f) != 1 || fwrite(d, 1, len, qbc_f) != len) { fclose(qbc_f); qbc_f = NULL; return; } fflush(qbc_f);
+    if (qbc_n == qbc_cap) qbc_ix = realloc(qbc_ix, (qbc_cap = qbc_cap ? qbc_cap * 2 : 512) * sizeof *qbc_ix);
+    qbc_ix[qbc_n++] = (struct QbcRec){name, src, qbc_end + (long)sizeof r, (uint32_t)len, true}; qbc_end += sizeof r + len; }
+// after start-up: records nobody used this run that a newer record of the same script replaces are dropped (the file is
+// copied without them) once they are over a quarter of it; then qbc.idx is written for the next start
+static void qbc_tidy(void) {
+    if (!qbc_f) return; char p[300], np[300], ip[300]; full(p, sizeof p, "native/qbc.bin"); full(np, sizeof np, "native/qbc.new"); full(ip, sizeof ip, "native/qbc.idx");
+    long stale = 0; bool *drop = calloc(qbc_n + 1, 1); for (int i = 0; i < qbc_n; i++) if (!qbc_ix[i].used) for (int j = i + 1; j < qbc_n; j++) if (qbc_ix[j].name == qbc_ix[i].name) { drop[i] = true; stale += qbc_ix[i].len + 24; break; }
+    double t = now_ms(); bool copied = false;
+    if (stale > qbc_end / 4 && stale > (1 << 20)) { FILE *o = fopen(np, "wb"); uint32_t h[2] = {0x4251494b, qbc_version()}; bool ok = o && fwrite(h, 4, 2, o) == 2; long at = 8; int k = 0; uint8_t *buf = NULL; size_t cap = 0; struct QbcRec *nl = malloc((qbc_n + 1) * sizeof *nl);
+        for (int i = 0; ok && i < qbc_n; i++) { if (drop[i]) continue; struct QbcRec e = qbc_ix[i]; if (e.len > cap) buf = realloc(buf, cap = e.len); struct { uint64_t name, src; uint32_t len, magic; } r = {e.name, e.src, e.len, 0x51425243};
+            fseek(qbc_f, e.off, SEEK_SET); ok = fread(buf, 1, e.len, qbc_f) == e.len && fwrite(&r, sizeof r, 1, o) == 1 && fwrite(buf, 1, e.len, o) == e.len; e.off = at + (long)sizeof r; at += sizeof r + e.len; nl[k++] = e; }
+        free(buf); if (o) fclose(o);
+        if (ok) { fclose(qbc_f); qbc_f = NULL; remove(ip); remove(p); if (!rename(np, p)) { qbc_f = fopen(p, "r+b"); free(qbc_ix); qbc_ix = nl; nl = NULL; qbc_n = qbc_cap = k; qbc_end = at; qbc_indexed = 0; copied = true; } }
+        else remove(np);   // the old file and its index stay as they were
+        free(nl); if (!qbc_f) { free(drop); return; } }
+    free(drop);
+    if (qbc_end != qbc_indexed && qbc_n) { FILE *x = fopen(ip, "wb"); struct { uint32_t magic, ver; int64_t end; uint32_t n, pad; } ih = {0x5844494b, qbc_version(), qbc_end, (uint32_t)qbc_n, 0};
+        if (x) { bool ok = fwrite(&ih, sizeof ih, 1, x) == 1 && fwrite(qbc_ix, sizeof *qbc_ix, qbc_n, x) == (size_t)qbc_n; fclose(x); if (!ok) remove(ip); else qbc_indexed = qbc_end; } }
+    say("qbc: %d records, %.1f MB%s, %.0f ms", qbc_n, qbc_end / 1e6, copied ? " (stale ones dropped)" : "", now_ms() - t); }
+// key: what the source is (0: its hash; a pack file: the pack and where in it, so a start need not read it). src NULL:
+// only the cache is looked at, and JS_UNINITIALIZED comes back when the source is needed
+static JSValue compile(JSContext *c, const char *src, size_t len, const char *name, uint64_t key, bool *hit) {
+    qbc_open(); *hit = false; if (!qbc_f) return src ? JS_Eval(c, src, len, name, JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY) : JS_UNINITIALIZED;
+    uint64_t nh = fnv64(name, strlen(name), 0xcbf29ce484222325ull), sh = key ? key : fnv64(src, len, 0xcbf29ce484222325ull ^ len); size_t bl; uint8_t *bc = qbc_get(nh, sh, &bl);
+    if (bc) { JSValue fn = JS_ReadObject(c, bc, bl, JS_READ_OBJ_BYTECODE); free(bc); if (!JS_IsException(fn)) { *hit = true; return fn; } JS_FreeValue(c, JS_GetException(c)); }
+    if (!src) return JS_UNINITIALIZED;
+    JSValue fn = JS_Eval(c, src, len, name, JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY); if (JS_IsException(fn)) return fn;
+    size_t sz; uint8_t *out = JS_WriteObject(c, &sz, fn, JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_STRIP_SOURCE); if (out) { qbc_put(nh, sh, out, sz); js_free(c, out); } else JS_FreeValue(c, JS_GetException(c));   // no source text: every function's (nested ones over and over) was most of the file
+    return fn; }
+GLF(js_run) {   // run(name): a script of the game, in the global scope
+    double tr = now_ms(); char p[768]; const char *s = JS_ToCString(c, v[0]); size_t len = 0; char *b = NULL; int pak; PakFile *pk = pak_find(s, &pak); full(p, sizeof p, s);
+    bool patched = n > 1 && JS_IsString(v[1]); uint64_t key = 0; JSValue fn = JS_UNINITIALIZED; bool hit = false; double ta = now_ms(), tc = 0;
+    if (patched) { const char *q = JS_ToCStringLen(c, &len, v[1]); b = malloc(len + 1); memcpy(b, q, len + 1); JS_FreeCString(c, q); }   // run(name, source): a patched copy
+    else if (pk) { struct { uint64_t id, off; uint64_t size; } k = {paks[pak].id, pk->off, pk->size}; key = fnv64(&k, sizeof k, 0x6b69706b71626331ull) | 1; double q = now_ms(); fn = compile(c, NULL, 0, s, key, &hit); tc = now_ms() - q;
+        if (!hit) { len = pk->size; b = malloc(len + 1); pak_read(pak, pk->off, (uint8_t *)b, len); b[len] = 0; } }
+    else { FILE *f = fopen(p, "rb"); if (!f) { JS_FreeCString(c, s); return JS_NewBool(c, false); } fseek(f, 0, SEEK_END); len = ftell(f); rewind(f); b = malloc(len + 1); len = fread(b, 1, len, f); b[len] = 0; fclose(f); }
+    static double compiling; static int hits, runs; double t0 = now_ms() - tc; if (!hit) fn = compile(c, b, len, s, key, &hit); double t1 = now_ms(); (void)ta; JSValue r = JS_IsException(fn) ? fn : JS_EvalFunction(c, fn); double t2 = now_ms();
+    compiling += t1 - t0; hits += hit; runs++; const char *rt = strstr(query, "runtimes");   // ?runtimes[=ms]: the scripts that took longer than that
+    if (rt && t2 - tr >= (rt[8] == '=' ? atof(rt + 9) : 0)) say("RUNT %s %zu file %.1f %s %.1f run %.1f (all: %d of %d from qbc.bin, %.0f ms compiling)", s, len, t0 - tr, hit ? "read" : "compile", t1 - t0, t2 - t1, hits, runs, compiling);
+    free(b); if (JS_IsException(r)) report(c, s); JS_FreeCString(c, s); JS_FreeValue(c, r); return JS_NewBool(c, true); }
+GLF(js_qbc_tidy) { qbc_tidy(); return JS_UNDEFINED; }
+static void rejected(JSContext *c, JSValueConst p, JSValueConst reason, bool handled, void *o) {
+    if (handled) return; JSValue g = JS_GetGlobalObject(c), f = JS_GetPropertyStr(c, g, "onRejection_"); JSValueConst a[2] = {p, reason}; JS_FreeValue(c, JS_Call(c, f, g, 2, a)); JS_FreeValue(c, f); JS_FreeValue(c, g); }
+#ifdef __SWITCH__
+// buttons pressed between two frames (a press shorter than a long frame, say while a fight loads) still count: a thread
+// samples the pad every 4 ms and the frame takes what it saw held since the last one
+static uint64_t pad_latch; static volatile bool input_run;
+static void input_thread(void *a) { PadState p; padInitializeDefault(&p); while (input_run) { padUpdate(&p); __atomic_fetch_or(&pad_latch, padGetButtons(&p), __ATOMIC_RELAXED); svcSleepThread(4000000); } }
+#endif
+static double t_main;   // start-up times: "start: ..." lines
+static double call_t; static int hang_ms;   // KI_HANG=<ms> (PC): stop any one call into the game after that long and say where it was
+// KI_PROF=<file> (PC) or &prof in the options: where the script is, sampled every 4 ms inside calls longer than 60 ms: "<ms into the call>|<stack>"
+static FILE *prof; static double prof_t;
+static void sample(JSContext *c) { double t = now_ms(); static double least; if (!least) { const char *q = strstr(query, "&prof="); least = q ? atof(q + 6) : 60; } if (t - call_t < least || t - prof_t < 2) return; prof_t = t; static JSValue fn; static bool in; if (in) return; in = true; if (!JS_IsObject(fn)) { const char *q = "(() => new Error().stack)"; fn = JS_Eval(c, q, strlen(q), "prof", 0); } JSValue e = JS_UNDEFINED, k = JS_Call(c, fn, JS_UNDEFINED, 0, NULL); in = false; const char *z = JS_ToCString(c, k);
+    if (z) { fprintf(prof, "%.0f|", t - call_t); int lines = 0; for (const char *q = z; *q && lines < 7; q++) { if (*q == '\n') { lines++; fputc(';', prof); } else fputc(*q, prof); } fputc('\n', prof); JS_FreeCString(c, z); } JS_FreeValue(c, k); JS_FreeValue(c, e); }
+static int watchdog(JSContext *c, void *o) { if (prof) sample(c); if (!hang_ms || now_ms() - call_t < hang_ms) return 0; call_t = now_ms(); say("watchdog:"); return 1; }
+static void jobs(JSRuntime *rt) { JSContext *c; int r; call_t = now_ms(); while ((r = JS_ExecutePendingJob(rt, &c))) { if (r < 0) report(c, "promise job"); } }
+#ifdef __SWITCH__
+static int nx_random(void *o, uint8_t *b, size_t n) { randomGet(b, n); return 0; }
+#endif
+static void game(void *arg) {
+    JSRuntimeOptions o = {.version = JS_RUNTIME_OPTIONS_VERSION};
+#ifdef __SWITCH__
+    o.random_bytes = nx_random;
+#endif
+    JSRuntime *rt = JS_NewRuntime3(&o); JS_SetMaxStackSize(rt, 6 << 20); JS_SetGCThreshold(rt, GC_LIMIT); JS_SetHostPromiseRejectionTracker(rt, rejected, NULL);
+    if (getenv("KI_HANG")) { hang_ms = atoi(getenv("KI_HANG")); JS_SetInterruptHandler(rt, watchdog, NULL); } call_t = now_ms();
+    if (getenv("KI_PROF")) prof = fopen(getenv("KI_PROF"), "w"); else if (strstr(query, "&prof")) { char pp[300]; full(pp, sizeof pp, "native/prof.txt"); prof = fopen(pp, "w"); } if (prof) JS_SetInterruptHandler(rt, watchdog, NULL);
+    JSContext *c = JS_NewContext(rt); JSValue g = JS_GetGlobalObject(c), x = JS_NewObject(c), gl = JS_NewObject(c);
+    JS_NewClassID(rt, &bitmap_id); JS_NewClass(rt, bitmap_id, &bitmap_class); JS_NewClassID(rt, &sound_id); JS_NewClass(rt, sound_id, &sound_class); JS_SetClassProto(c, sound_id, JS_NewObject(c)); JSValue bp = JS_NewObject(c);
+    JS_SetPropertyStr(c, bp, "close", JS_NewCFunction(c, js_bitmap_close, "close", 0)); JS_SetPropertyStr(c, bp, "pixels", JS_NewCFunction(c, js_bitmap_pixels, "pixels", 0)); JS_SetClassProto(c, bitmap_id, bp);
+    JS_SetPropertyFunctionList(c, gl, gl_functions, sizeof gl_functions / sizeof *gl_functions);
+    static const JSCFunctionListEntry fns[] = {E("read", js_read, 1), E("size", js_size, 1), E("write", js_write, 2), E("text", js_text, 1), E("bytes", js_bytes, 1), E("gunzip", js_gunzip, 1), E("inflate", js_inflate, 4), E("bitmap", js_bitmap, 4), E("decode", js_decode, 2),
+        E("decoded", js_decoded, 1), E("artFrame", js_art_frame, 4), E("pad", js_pad, 0), E("now", js_now, 0), E("print", js_print, 1), E("quit", js_quit, 0), E("run", js_run, 2), E("qbcTidy", js_qbc_tidy, 0), E("stats", js_stats, 0), E("bitmapBytes", js_bitmaps, 0), E("fill", js_fill, 11), E("blit", js_blit, 15), E("rgb555", js_rgb555, 2), E("alpha555", js_alpha555, 3), E("sprite", js_sprite, 15), E("stage2", js_stage2, 14), E("stage2Run", js_stage2_run, 0), E("skyTiles", js_sky_tiles, 3), E("skyRows", js_sky_rows, 7), E("project1", js_project1, 3), E("stage1", js_stage1, 9), E("stage1Run", js_stage1_run, 0), E("skyLayer", js_sky_layer, 7), E("skyPatch", js_sky_patch, 3), E("tint", js_tint, 2), E("cloud", js_cloud, 10), E("panorama", js_panorama, 5), E("overlay", js_overlay, 4), E("canyon", js_canyon, 5), E("canyonWide", js_canyon_wide, 8), E("springs", js_springs, 5), E("gc", js_gc, 0), E("skyPlan", js_sky_plan, 8), E("planDecode", js_plan_decode, 4), E("beamRow", js_beam_row, 5), E("box", js_box, 1), E("boxPixels", js_box_pixels, 6), E("used", js_used, 1), E("quadVerts", js_quad_verts, 14), E("motion", js_motion, 3), E("shares", js_shares, 5), E("soundDecode", js_sound_decode, 2), E("soundPitch", js_sound_pitch, 3), E("soundPeek", js_sound_peek, 3), E("play", js_play, 9), E("gain", js_gain, 3), E("stop", js_stop, 1), E("ended", js_ended, 0), E("atime", js_atime, 0), E("font", js_font, 1), E("glyphs", js_text_shape, 6), E("ink", js_ink, 10), E("unmultiply", js_unmultiply, 2), E("mips", js_mips, 9), E("arc", js_arc, 6), E("arcBlocks", js_arc_blocks, 1), E("differ", js_differ, 2), E("shape", js_shape, 7), E("polygon", js_polygon, 4), E("side", js_side, 8), E("picture", js_picture, 12), E("stain", js_stain, 13), E("alpha", js_alpha, 1), E("tone", js_tone, 2), E("texture", js_texture, 4), E("quad", js_quad, 13), E("path", js_path, 9), E("pour", js_pour, 13), E("clip", js_clip, 8), E("layer", js_layer, 6), E("cut", js_cut, 6), E("fire", js_fire, 6), E("base64", js_base64, 1), E("sky", js_sky, 11), E("blur", js_blur, 4), E("warp", js_warp, 13)};
+    JS_SetPropertyFunctionList(c, x, fns, sizeof fns / sizeof *fns);
+    JS_SetPropertyStr(c, x, "gl", gl); JS_SetPropertyStr(c, x, "query", JS_NewString(c, query)); JS_SetPropertyStr(c, x, "width", JS_NewInt32(c, W)); JS_SetPropertyStr(c, x, "height", JS_NewInt32(c, H));
+    JS_SetPropertyStr(c, x, "maxFrames", JS_NewInt32(c, max_frames)); JS_SetPropertyStr(c, g, "nx", x);
+    say("start: script engine %.0f ms", now_ms() - t_main); JSValueConst a = JS_NewString(c, "native/env.js"); JS_FreeValue(c, js_run(c, JS_UNDEFINED, 1, &a)); a = JS_NewString(c, "native/boot.js"); JS_FreeValue(c, js_run(c, JS_UNDEFINED, 1, &a)); jobs(rt); say("start: game scripts done %.0f ms", now_ms() - t_main);
+    JSValue frame = JS_GetPropertyStr(c, g, "frame_"); JSValue pump = JS_GetPropertyStr(c, g, "pump_"), timers = JS_GetPropertyStr(c, g, "timers_"); double t0 = now_ms(), slow = 0, busy = 0; int count = 0, late = 0, over = 0; double shown = now_ms(); extern double gfx_waited;
+#ifdef __SWITCH__
+    PadState pad; padConfigureInput(2, HidNpadStyleSet_NpadStandard); padInitializeDefault(&pad);
+    static Thread in_th; input_run = true; bool in_ok = R_SUCCEEDED(threadCreate(&in_th, input_thread, NULL, NULL, 0x4000, 0x2B, 2)); if (in_ok) threadStart(&in_th);
+#endif
+    while (!quit) {
+#ifdef __SWITCH__
+        if (!appletMainLoop()) break; padUpdate(&pad); uint64_t k = padGetButtons(&pad) | __atomic_exchange_n(&pad_latch, 0, __ATOMIC_RELAXED); pad_word = 0;
+        static const struct { uint64_t nx; int b; } map[] = {{HidNpadButton_B, 0}, {HidNpadButton_A, 1}, {HidNpadButton_Y, 2}, {HidNpadButton_X, 3}, {HidNpadButton_L, 4}, {HidNpadButton_R, 5}, {HidNpadButton_ZL, 6}, {HidNpadButton_ZR, 7},
+            {HidNpadButton_Minus, 8}, {HidNpadButton_Plus, 9}, {HidNpadButton_StickL, 10}, {HidNpadButton_StickR, 11}, {HidNpadButton_Up, 12}, {HidNpadButton_Down, 13}, {HidNpadButton_Left, 14}, {HidNpadButton_Right, 15}};
+        for (size_t i = 0; i < sizeof map / sizeof *map; i++) if (k & map[i].nx) pad_word |= 1u << map[i].b;
+        for (int i = 0; i < 2; i++) { HidAnalogStickState s = padGetStickPos(&pad, i); stick[i * 2] = s.x / 32767.f; stick[i * 2 + 1] = -s.y / 32767.f; }
+        if ((k & (HidNpadButton_Plus | HidNpadButton_Minus)) == (HidNpadButton_Plus | HidNpadButton_Minus) && (k & HidNpadButton_L) && (k & HidNpadButton_R)) break;   // L + R + Plus + Minus leaves
+#endif
+#ifndef __SWITCH__
+        { static const char *script; static int f; if (!script && !(script = getenv("KI_PAD"))) script = ""; pad_word = 0; for (const char *q = script; *q;) { int a, b; unsigned m; if (sscanf(q, "%d-%d:%x", &a, &b, &m) == 3 && f >= a && f < b) pad_word |= m; q = strchr(q, ','); if (!q) break; q++; } f++; }   // KI_PAD="60-64:2,120-124:2000": buttons (hex) held in those frames
+#endif
+        gfx_waited = 0; double t = now_ms(); call_t = t; JSValue r = JS_Call(c, frame, g, 0, NULL); if (JS_IsException(r)) report(c, "frame"); JS_FreeValue(c, r); jobs(rt);
+        double d = now_ms() - t - gfx_waited; busy += d; if (d > 16.6) over++;
+        if (count == 0 && t_main > 0) say("start: first frame's script %.0f ms (from %.0f ms)", now_ms() - t, t - t_main);
+        while (now_ms() - t < 11) {   // loading: hand over pictures as they finish, not once a frame; timers due meanwhile run too
+            LOCK; bool more = todo || done_ || working; UNLOCK; int32_t ran = 0;
+            JSValue tr = JS_Call(c, timers, g, 0, NULL); if (JS_IsException(tr)) report(c, "timers"); else JS_ToInt32(c, &ran, tr); JS_FreeValue(c, tr); jobs(rt);
+            if (!more && !ran) break; if (!more) continue;
+            JSValue g2 = JS_Call(c, pump, g, 0, NULL); if (JS_IsException(g2)) report(c, "pump"); JS_FreeValue(c, g2); jobs(rt);
+            if (ran) continue;
+#ifdef __SWITCH__
+            svcSleepThread(200000);
+#else
+            usleep(200);
+#endif
+        } if (d > slow) slow = d;
+        gfx_present(); count++; if (count == 1 && t_main > 0) { say("start: first picture %.0f ms", now_ms() - t_main); t_main = -1; } { static int frames_shown; if (++frames_shown == 240) qbc_tidy(); }   // once, 4 s in { double q = now_ms(); if (q - shown > 25) late++; shown = q; }
+        if (now_ms() - t0 >= 5000) { char b[300]; gfx_stats(b, sizeof b); JSMemoryUsage m = {0}; static int lines; if (lines++ % 12 == 0) JS_ComputeMemoryUsage(rt, &m);   // walks every object: now and then
+            say("[%6.1f] %.1f fps, script %.2f ms (max %.1f, %d over 16.6), %d late, js %.0f MB, bitmaps %.0f MB, %s", now_ms() / 1000, count * 1000 / (now_ms() - t0), busy / count, slow, over, late, m.memory_used_size / 1048576., bitmap_bytes / 1048576., b);
+            t0 = now_ms(); count = late = over = 0; busy = slow = 0; shown = t0; }
+    }
+#ifdef __SWITCH__
+    input_run = false; if (in_ok) { threadWaitForExit(&in_th); threadClose(&in_th); }
+#endif
+    say("leaving"); quit = true; if (prof) fclose(prof);
+}
+#ifdef __SWITCH__
+// hbmenu starts every program in one and the same process: memory that an earlier one marked uncached (for its GPU) and did
+// not give back comes to us as ordinary heap, and is some 30 times slower to work in. Called before anything is uncached here.
+static void clean_heap(void) {
+    u64 at = 0, size = 0, found = 0, fixed = 0; if (envHasHeapOverride()) { at = (u64)envGetHeapOverrideAddr(); size = envGetHeapOverrideSize(); } else { svcGetInfo(&at, InfoType_HeapRegionAddress, CUR_PROCESS_HANDLE, 0); svcGetInfo(&size, InfoType_HeapRegionSize, CUR_PROCESS_HANDLE, 0); }
+    for (u64 end = at + size; at < end;) { MemoryInfo m; u32 page; if (R_FAILED(svcQueryMemory(&m, &page, at)) || !m.size) break; u64 to = m.addr + m.size < end ? m.addr + m.size : end; if ((m.type & 0xFF) == MemType_Heap && (m.attr & MemAttr_IsUncached)) { found += to - at; if (R_SUCCEEDED(svcSetMemoryAttribute((void *)at, to - at, 8, 0))) fixed += to - at; } at = to; }
+    if (found) printf("heap: %llu MB left uncached by an earlier program, %llu MB put right\n", (unsigned long long)(found >> 20), (unsigned long long)(fixed >> 20)); }
+#endif
+int main(int argc, char **argv) {
+    t_main = now_ms();
+#ifdef __SWITCH__
+    socketInitializeDefault(); nxlinkStdio(); setvbuf(stdout, NULL, _IOLBF, 512); appletSetMediaPlaybackState(true); clean_heap();
+    FILE *qf = fopen("sdmc:/switch/ki-ultimate/native/query.txt", "r"); if (qf) { char q[512]; if (fgets(q, sizeof q, qf)) { q[strcspn(q, "\r\n")] = 0; if (q[0]) strcpy(query, q); } fclose(qf); }   // other options, without rebuilding
+#else
+    if (argc > 1) snprintf(root, sizeof root, "%s", argv[1]); if (argc > 2) snprintf(query, sizeof query, "%s", argv[2]); if (argc > 3) max_frames = atoi(argv[3]);
+#endif
+    char p[300]; full(p, sizeof p, "native/log.txt"); logf_ = fopen(p, "w"); gfx_init(W, H); say("start: graphics %.0f ms", now_ms() - t_main); audio_init(); pak_open(); say("start: sound and packs %.0f ms", now_ms() - t_main);
+#ifdef __SWITCH__
+    for (int i = 0; i < workers; i++) { threadCreate(&th[i], worker, NULL, NULL, 1 << 20, 0x2D, i % 2 + 1); threadStart(&th[i]); }
+    static Thread m; threadCreate(&m, game, NULL, NULL, 8 << 20, 0x2C, 0); threadStart(&m); threadWaitForExit(&m); threadClose(&m);
+#else
+    for (int i = 0; i < workers; i++) pthread_create(&th[i], NULL, worker, NULL); game(NULL);
+#endif
+    for (int i = 0; i < workers; i++) { Job *j = calloc(1, sizeof *j); j->id = -1; push(j); }
+#ifdef __SWITCH__
+    for (int i = 0; i < workers; i++) { threadWaitForExit(&th[i]); threadClose(&th[i]); }
+#else
+    for (int i = 0; i < workers; i++) pthread_join(th[i], NULL);
+#endif
+    audio_exit(); gfx_exit(); if (logf_) fclose(logf_);
+#ifdef __SWITCH__
+    socketExit();
+#endif
+    return 0;
+}
