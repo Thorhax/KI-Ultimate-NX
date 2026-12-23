@@ -679,7 +679,9 @@ static void game(void *arg) {
     while (!quit) {
 #ifdef __SWITCH__
         if (!appletMainLoop()) break; padUpdate(&pad); uint64_t k = padGetButtons(&pad) | __atomic_exchange_n(&pad_latch, 0, __ATOMIC_RELAXED); pad_word = 0;
-        static const struct { uint64_t nx; int b; } map[] = {{HidNpadButton_B, 0}, {HidNpadButton_A, 1}, {HidNpadButton_Y, 2}, {HidNpadButton_X, 3}, {HidNpadButton_L, 4}, {HidNpadButton_R, 5}, {HidNpadButton_ZL, 6}, {HidNpadButton_ZR, 7},
+        // by letter (the user's choice, 2026-12-23): Switch A is the game's A (confirm), B its B (back), X its X, Y its Y; js/boot.js names
+        // the Nintendo prompts the same way, so every prompt shows the Switch button to press
+        static const struct { uint64_t nx; int b; } map[] = {{HidNpadButton_A, 0}, {HidNpadButton_B, 1}, {HidNpadButton_X, 2}, {HidNpadButton_Y, 3}, {HidNpadButton_L, 4}, {HidNpadButton_R, 5}, {HidNpadButton_ZL, 6}, {HidNpadButton_ZR, 7},
             {HidNpadButton_Minus, 8}, {HidNpadButton_Plus, 9}, {HidNpadButton_StickL, 10}, {HidNpadButton_StickR, 11}, {HidNpadButton_Up, 12}, {HidNpadButton_Down, 13}, {HidNpadButton_Left, 14}, {HidNpadButton_Right, 15}};
         for (size_t i = 0; i < sizeof map / sizeof *map; i++) if (k & map[i].nx) pad_word |= 1u << map[i].b;
         for (int i = 0; i < 2; i++) { HidAnalogStickState s = padGetStickPos(&pad, i); stick[i * 2] = s.x / 32767.f; stick[i * 2 + 1] = -s.y / 32767.f; }

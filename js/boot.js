@@ -26,7 +26,9 @@
     m.build_ = shakeBuild; m.shipped_ = shipped; globalThis.nxShakeMap_ = m; return m; };
   // Changes to the game's scripts, made as they load; the files stay as released. The metal titles (READY, K.O., ...) are
   // hundreds of stacked layers each: made once with &bake on the PC (bake.py), then native/art/metal/*.png.
-  const PATCH = { 'js/engine/native-weather-ki2.js': [   // the rain / snow flakes in C (host.c weather2): up to 200 flakes, 16 pixels each, a frame. ?nowx: in JS
+  const PATCH = { 'js/ui/input.js': [   // Nintendo prompts by letter, as host.c maps the Switch buttons (A confirms; a prompt's letter is the button to press)
+      ["nsp: { a:'B', b:'A', x:'Y', y:'X',", "nsp: { a:'A', b:'B', x:'X', y:'Y',"]],
+    'js/engine/native-weather-ki2.js': [   // the rain / snow flakes in C (host.c weather2): up to 200 flakes, 16 pixels each, a frame. ?nowx: in JS
       ["for(let i=0;i<n;i++){", "const c_=/nowx/.test(nx.query)?undefined:nx.weather2(s.pool,s.mask,n,snow?1:0,base,bias,spread,shift,s.seed,count|0);if(c_!==undefined)s.seed=c_;else for(let i=0;i<n;i++){"]],
     'js/render/native-sky.js': [   // decoding and colouring in C (host.c); ?skycheck does both ways and compares
       ['const words=text=>{', 'const words=text=>{if(typeof text!=="string")return text;if(text.length){const b=nx.base64(text);return new Uint16Array(b,0,b.byteLength>>>1);}'],
