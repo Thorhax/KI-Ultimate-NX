@@ -31,4 +31,5 @@ void gfx_draw(const GfxUniforms *u, const GfxState *s, int a, int b, const float
 void gfx_present(void) {
     if (shot) { char p[512]; snprintf(p, sizeof p, "%s/%d.ppm", getenv("KI_SHOT_DIR") ? getenv("KI_SHOT_DIR") : ".", frame); FILE *f = fopen(p, "wb"); if (f) { fprintf(f, "P6\n%d %d\n255\n", FW, FH); for (int i = 0; i < FW * FH; i++) fwrite(fb + i * 4, 1, 3, f); fclose(f); } } shot = wanted(++frame);
     static struct timespec n; if (!n.tv_sec) clock_gettime(CLOCK_MONOTONIC, &n); n.tv_nsec += 16666667; if (n.tv_nsec >= 1000000000) { n.tv_nsec -= 1000000000; n.tv_sec++; } struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); if (t.tv_sec > n.tv_sec + 1) n = t; clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &n, NULL); }
+double gfx_block_mb(void) { return 0; }
 void gfx_stats(char *b, int n) { snprintf(b, n, "draws %d verts %d uploads %d (%.1f MB) textures %d", draws, verts, uploads, bytes / 1048576., live); draws = verts = uploads = 0; bytes = 0; }

@@ -9,12 +9,18 @@
   const matches = (game, T) => { if (same[game] !== undefined) return same[game]; const b = new Uint8Array(nx.arcBlocks(game)); let ok = b.length === T.length;
     for (let i = 0; ok && i < T.length; i++) if (!!T[i] !== !!b[i]) ok = false; if (!ok) nx.print('WARN arc: the C blocks are not for this ki' + game + '.js; the script runs it'); return same[game] = ok; };
   // called by KIMachine's constructor (patched in boot.js) with its fresh blocks
+  // the CPU opponent's AI (js/engine/native-arcade-ai.js: its own machine, js/engine/gen/ai-kiN.js) is blocks of the same program:
+  // those the same as the program's run in C, its own stubs (and the random number block it puts in) in the script, and a block it
+  // does not have stops in the script's interp() as before ("escaped extracted kernel"). ?noaiarc: all in the script
+  const aiSame = {}, aiMap = (game, T) => { if (aiSame[game] !== undefined) return aiSame[game]; const b = new Uint8Array(nx.arcBlocks(game, true)); let ok = b.length === T.length;
+    for (let i = 0; ok && i < T.length; i++) if (!!T[i] !== !!b[i]) ok = false; if (!ok) nx.print('WARN arc: the C blocks are not for this ai-ki' + game + '.js; the script runs the AI'); return aiSame[game] = ok ? b : null; };
   globalThis.arcWrap_ = (m, gen) => {
-    const game = gen === globalThis.KIGen_ki1 ? 1 : gen === globalThis.KIGen_ki2 ? 2 : 0, T = m.T;
-    if (!game || !matches(game, T)) return T;
-    const first = T.slice(), hooks = new Uint8Array(T.length);
+    const ai = gen === globalThis.KIArcadeAI1 ? 1 : gen === globalThis.KIArcadeAI2 ? 2 : 0, game = ai || (gen === globalThis.KIGen_ki1 ? 1 : gen === globalThis.KIGen_ki2 ? 2 : 0), T = m.T;
+    if (!game || (ai ? /noaiarc/.test(nx.query) || !aiMap(game, T) : !matches(game, T))) return T;
+    const first = T.slice(), hooks = new Uint8Array(T.length), base = new Uint8Array(T.length);
+    if (ai) { const b = aiMap(game, T); for (let i = 0; i < b.length; i++) base[i] = hooks[i] = b[i] === 1 ? 0 : 1; m.arcAi_ = ai; }
     m.arcGame_ = game; m.arc_ = [m.ram, m.ram2, m.rl, m.rh, new Uint8Array(m.fi.buffer), m.cp0, hooks, new Float64Array(12), null, null];
-    return new Proxy(T, { set(t, k, v) { t[k] = v; const i = +k; if (i >= 0 && i < hooks.length) hooks[i] = v === first[i] ? 0 : 1; return true; } });
+    return new Proxy(T, { set(t, k, v) { t[k] = v; const i = +k; if (i >= 0 && i < hooks.length) hooks[i] = v === first[i] ? base[i] : 1; return true; } });
   };
   const load = (m, s) => { m.cyc = s[0]; m.hiL = s[1]; m.hiH = s[2]; m.loL = s[3]; m.loH = s[4]; m.fcsr = s[5]; };
   const keep = (m, s) => { s[0] = m.cyc; s[1] = m.hiL; s[2] = m.hiH; s[3] = m.loL; s[4] = m.loH; s[5] = m.fcsr; };

@@ -3,6 +3,7 @@
 //   PC:     ki-port <root> [options as key=value]      (gfx_null.c: nothing is drawn)
 //   Switch: ki-port.nro, root sdmc:/switch/ki-ultimate
 #include <stdio.h>
+#include <malloc.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
@@ -14,7 +15,7 @@
 #include "gfx.h"
 #include "audio.h"
 #include "mips.h"
-JSValue js_arc(JSContext *c, JSValueConst t, int n, JSValueConst *v); JSValue js_arc_blocks(JSContext *c, JSValueConst t, int n, JSValueConst *v);
+JSValue js_arc(JSContext *c, JSValueConst t, int n, JSValueConst *v); JSValue js_big_allocs(JSContext *c, JSValueConst t, int n, JSValueConst *v); JSValue js_arc_blocks(JSContext *c, JSValueConst t, int n, JSValueConst *v);
 #include "paint.h"
 #include "stage.h"
 #define STB_TRUETYPE_IMPLEMENTATION
@@ -107,7 +108,9 @@ static JSValue js_text(JSContext *c, JSValueConst t, int n, JSValueConst *v) {  
 }
 static JSValue js_bytes(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
     size_t len; const char *s = JS_ToCStringLen(c, &len, v[0]); JSValue r = JS_NewArrayBufferCopy(c, (const uint8_t *)s, len); JS_FreeCString(c, s); return r; }
-static void *plain_free(JSRuntime *r, void *o, void *p, size_t n) { if (n) return realloc(p, n); free(p); return NULL; }
+static long ext_bytes;   // file data and the like the host gave the script as ArrayBuffers, still held (nx.memParts)
+static void *plain_free(JSRuntime *r, void *o, void *p, size_t n) { if (p) ext_bytes -= (long)malloc_usable_size(p); if (n) { void *q = realloc(p, n); if (q) ext_bytes += (long)malloc_usable_size(q); return q; } free(p); return NULL; }
+static void *ext_(void *d) { if (d) ext_bytes += (long)malloc_usable_size(d); return d; }
 // unpacks raw deflate (window -15) or gzip (31) data into exactly `size` bytes (gzip: grows if the trailer's size was short)
 static uint8_t *unzip(const uint8_t *src, size_t len, int window, size_t *size) {
     z_stream z = {0}; if (inflateInit2(&z, window) != Z_OK) return NULL; size_t cap = *size ? *size : len * 4 + 64; uint8_t *d = malloc(cap + 1); int r = Z_OK;
@@ -119,10 +122,10 @@ static JSValue js_gunzip(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
     size_t len; uint8_t *b = JS_GetArrayBuffer(c, &len, v[0]); if (!b) return JS_EXCEPTION;
     if (len < 18 || b[0] != 0x1f || b[1] != 0x8b) return JS_ThrowTypeError(c, "not gzip");
     size_t size = b[len - 4] | b[len - 3] << 8 | b[len - 2] << 16 | (uint32_t)b[len - 1] << 24; uint8_t *d = unzip(b, len, 31, &size);
-    if (!d) return JS_ThrowTypeError(c, "bad gzip"); return JS_NewArrayBuffer(c, d, size, 0, plain_free, NULL, false); }
+    if (!d) return JS_ThrowTypeError(c, "bad gzip"); return JS_NewArrayBuffer(c, ext_(d), size, 0, plain_free, NULL, false); }
 static JSValue js_inflate(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // inflate(buffer, offset, bytes, bytes unpacked) -> ArrayBuffer
     size_t len; uint8_t *b = JS_GetArrayBuffer(c, &len, v[0]); int64_t off, z, u; if (!b) return JS_EXCEPTION; JS_ToInt64(c, &off, v[1]); JS_ToInt64(c, &z, v[2]); JS_ToInt64(c, &u, v[3]); if (off < 0 || z < 0 || u < 0 || off + z > (int64_t)len) return JS_ThrowRangeError(c, "inflate");
-    size_t size = u; uint8_t *d = unzip(b + off, z, -15, &size); if (!d) return JS_ThrowTypeError(c, "bad deflate data"); return JS_NewArrayBuffer(c, d, u, 0, plain_free, NULL, false); }
+    size_t size = u; uint8_t *d = unzip(b + off, z, -15, &size); if (!d) return JS_ThrowTypeError(c, "bad deflate data"); return JS_NewArrayBuffer(c, ext_(d), u, 0, plain_free, NULL, false); }
 
 // ---- images: Bitmap {width, height, close(), pixels()}, RGBA with alpha multiplied in ----
 typedef struct { int w, h; uint8_t *px; } Bitmap;
@@ -175,7 +178,7 @@ static pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t 
 #define WAKE pthread_cond_signal(&cv)
 #endif
 static void decode(Job *j) { int k;
-    if (j->kind == 1) { Sound *s = calloc(1, sizeof *s); s->refs = 1; if (sound_decode(s, j->in, j->len)) j->snd = s; else free(s); free(j->in); j->in = NULL; return; }
+    if (j->kind == 1) { Sound *s = calloc(1, sizeof *s); s->refs = 1; if (sound_decode(s, j->in, j->len)) { j->snd = s; sound_count(s); } else free(s); free(j->in); j->in = NULL; return; }
     if (j->kind == 3) { FILE *f = fopen((char *)j->in, "rb"); free(j->in); j->in = NULL; j->out = NULL; size_t want = j->len; j->len = 0; if (!f) return; setvbuf(f, NULL, _IONBF, 0);
         if (j->ratio > 0 && fseeko(f, (int64_t)j->ratio, SEEK_SET)) { fclose(f); return; } uint8_t *d = malloc(want + 1); if (d) { j->len = fread(d, 1, want, f); j->out = d; } fclose(f); return; }
     if (j->kind == 6) { char *path = (char *)j->out; j->out = NULL; size_t n = j->len; j->len = 0; char tmp[800]; snprintf(tmp, sizeof tmp, "%s.new", path); FILE *f = fopen(tmp, "wb"); z_stream z = {0};
@@ -185,9 +188,11 @@ static void decode(Job *j) { int k;
         free(j->in); j->in = NULL; free(path); return; }
     if (j->kind == 4) { uint8_t *d = malloc(j->len + 1); j->out = d; if (d) j->len = pak_read(j->w, (int64_t)j->ratio, d, j->len); else j->len = 0; return; }
     if (j->kind == 5) { const uint8_t *b = j->in; size_t len = j->len, size = b[len - 4] | b[len - 3] << 8 | b[len - 2] << 16 | (uint32_t)b[len - 1] << 24; j->out = unzip(b, len, 31, &size); j->len = j->out ? size : 0; free(j->in); j->in = NULL; return; }
-    if (j->kind == 2) { j->snd = calloc(1, sizeof *j->snd); j->snd->refs = 1; sound_pitch(j->snd, j->from, j->ratio); sound_unref(j->from); return; }
+    if (j->kind == 2) { j->snd = calloc(1, sizeof *j->snd); j->snd->refs = 1; sound_pitch(j->snd, j->from, j->ratio); sound_count(j->snd); sound_unref(j->from); return; }
     uint8_t *p = stbi_load_from_memory(j->in, (int)j->len, &j->w, &j->h, &k, 4); free(j->in); j->in = NULL; if (p) premultiply(p, p, (size_t)j->w * j->h); j->out = p; }
-static void work(void) { for (;;) { LOCK; while (!todo) WAIT; Job *j = todo; todo = j->next; if (!todo) todo_end = &todo; UNLOCK; if (j->id < 0) return; LOCK; working++; UNLOCK; decode(j); LOCK; working--; j->next = done_; done_ = j; UNLOCK; } }
+static double wk_ms[8], wk_wait[8]; static int wk_n[8]; static double wk_in[8];   // worker time per job kind (nx.workStats)
+static void work(void) { for (;;) { LOCK; while (!todo) WAIT; Job *j = todo; todo = j->next; if (!todo) todo_end = &todo; UNLOCK; if (j->id < 0) return; LOCK; working++; UNLOCK; int kd = j->kind & 7; double in = (double)j->len, t0 = now_ms(); decode(j); double dt = now_ms() - t0; LOCK; wk_ms[kd] += dt; wk_n[kd]++; wk_in[kd] += in; working--; j->next = done_; done_ = j; UNLOCK; } }
+static JSValue js_work_stats(JSContext *c, JSValueConst t, int n, JSValueConst *v) { char b[400]; int o = 0; LOCK; for (int k = 0; k < 8; k++) if (wk_n[k]) o += snprintf(b + o, sizeof b - o, "%skind %d: %d jobs %.0f ms %.1f MB in", o ? ", " : "", k, wk_n[k], wk_ms[k], wk_in[k] / 1048576), wk_n[k] = 0, wk_ms[k] = wk_in[k] = 0; UNLOCK; b[o] = 0; return JS_NewString(c, b); }
 #ifdef __SWITCH__
 static void worker(void *a) { work(); }
 #else
@@ -225,7 +230,7 @@ static JSValue js_decode(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
     Job *j = calloc(1, sizeof *j); JS_ToInt32(c, &j->id, v[0]); j->in = malloc(len); memcpy(j->in, b, len); j->len = len; push(j); return JS_UNDEFINED; }
 static JSValue js_decoded(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // decoded(fn): fn(id, Bitmap | null) for each finished one
     LOCK; Job *l = done_; done_ = NULL; UNLOCK; int k = 0;
-    while (l) { Job *j = l; l = j->next; JSValue a[2] = {JS_NewInt32(c, j->id), j->kind == 6 ? JS_NewBool(c, j->len != 0) : j->kind >= 3 ? (j->out ? JS_NewArrayBuffer(c, j->out, j->len, 0, plain_free, NULL, false) : JS_NULL) : j->snd ? sound_new(c, j->snd) : j->out ? bitmap_new(c, j->w, j->h, j->out) : JS_NULL};
+    while (l) { Job *j = l; l = j->next; JSValue a[2] = {JS_NewInt32(c, j->id), j->kind == 6 ? JS_NewBool(c, j->len != 0) : j->kind >= 3 ? (j->out ? JS_NewArrayBuffer(c, ext_(j->out), j->len, 0, plain_free, NULL, false) : JS_NULL) : j->snd ? sound_new(c, j->snd) : j->out ? bitmap_new(c, j->w, j->h, j->out) : JS_NULL};
         JSValue r = JS_Call(c, v[0], JS_UNDEFINED, 2, a); JS_FreeValue(c, a[1]); if (JS_IsException(r)) JS_FreeValue(c, JS_GetException(c)); else JS_FreeValue(c, r); free(j); k++; }
     return JS_NewInt32(c, k); }
 
@@ -620,6 +625,13 @@ GLF(g_data) { size_t len; uint8_t *b = bytes_of(c, v[2], &len); int count = I(4)
 GLF(g_draw) { gfx_draw(&U, &S, bound[0], bound[1], verts, I(2)); return JS_UNDEFINED; }
 GLF(g_nop) { return JS_NewInt32(c, 1); }
 GLF(js_stats) { char b[300]; gfx_stats(b, sizeof b); return JS_NewString(c, b); }
+// process memory in MB: [used, total] (the application pool under a title takeover; the applet pool from the album)
+GLF(js_mem) { uint64_t u = 0, tot = 0;
+#ifdef __SWITCH__
+    svcGetInfo(&u, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0); svcGetInfo(&tot, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+#endif
+    struct mallinfo mi = mallinfo();   // [2] heap in use (malloc, deko3d blocks), [3] heap obtained from the system so far
+    JSValue r = JS_NewArray(c); JS_SetPropertyUint32(c, r, 0, JS_NewFloat64(c, u / 1048576.)); JS_SetPropertyUint32(c, r, 1, JS_NewFloat64(c, tot / 1048576.)); JS_SetPropertyUint32(c, r, 2, JS_NewFloat64(c, (double)(size_t)mi.uordblks / 1048576.)); JS_SetPropertyUint32(c, r, 3, JS_NewFloat64(c, (double)(size_t)mi.arena / 1048576.)); return r; }
 static const JSCFunctionListEntry gl_functions[] = {
 #define E(n, f, k) JS_CFUNC_DEF(n, k, f)
     E("getUniformLocation", g_loc, 2), E("uniform1i", g_u1i, 2), E("uniform2i", g_u2i, 3), E("uniform1f", g_u1f, 2), E("uniform2f", g_u2f, 3), E("uniform4f", g_u4f, 5), E("uniform4fv", g_u4fv, 2),
@@ -637,6 +649,14 @@ GLF(js_now) { return JS_NewFloat64(c, now_ms()); }
 GLF(js_print) { const char *s = JS_ToCString(c, v[0]); say("%s", s ? s : "?"); JS_FreeCString(c, s); return JS_UNDEFINED; }
 GLF(js_quit) { quit = true; return JS_UNDEFINED; }
 GLF(js_bitmaps) { return JS_NewInt64(c, bitmap_bytes); }
+#ifdef QJS_REFERRERS
+JSValue JS_DebugPath(JSContext *ctx, JSValueConst v, int max);
+GLF(js_debug_path) { return JS_DebugPath(c, v[0], 40); }
+#endif
+// memory by kind, MB: script heap (QuickJS's own count), ArrayBuffers in it, objects (count), decoded pictures, decoded sound, GPU texture blocks
+GLF(js_mem_parts) { JSMemoryUsage u; JS_ComputeMemoryUsage(JS_GetRuntime(c), &u); char b[300];
+    snprintf(b, sizeof b, "script %.0f MB (buffers %.0f MB, %lld objects, %lld strings %.0f MB), pictures %.0f MB, sound %.0f MB, gpu blocks %.0f MB, host buffers %.0f MB", u.malloc_size / 1048576., u.binary_object_size / 1048576., (long long)u.obj_count, (long long)u.str_count, u.str_size / 1048576., bitmap_bytes / 1048576., sound_bytes / 1048576., gfx_block_mb(), ext_bytes / 1048576.);
+    return JS_NewString(c, b); }
 static void report(JSContext *c, const char *where) { JSValue e = JS_GetException(c), k = JS_GetPropertyStr(c, e, "stack"); const char *m = JS_ToCString(c, e), *st = JS_ToCString(c, k);
     say("ERROR in %s: %s\n%s", where, m ? m : "?", st ? st : ""); JS_FreeCString(c, m); JS_FreeCString(c, st); JS_FreeValue(c, k); JS_FreeValue(c, e); }
 // Compiled scripts (?noqbc: none): native/qbc.bin keeps each script's QuickJS bytecode, keyed by its name and the hash of the
@@ -724,7 +744,7 @@ static double call_t; static int hang_ms;   // KI_HANG=<ms> (PC): stop any one c
 // KI_PROF=<file> (PC) or &prof in the options: where the script is, sampled every 4 ms inside calls longer than 60 ms: "<ms into the call>|<stack>"
 static FILE *prof; static double prof_t;
 static int prof_frame;   // the frame a profile sample was taken in (prof.txt: ms@frame|stack)
-static void sample(JSContext *c) { double t = now_ms(); static double least; if (!least) { const char *q = strstr(query, "&prof="); least = q ? atof(q + 6) : 60; } if (t - call_t < least || t - prof_t < 2) return; prof_t = t; static JSValue fn; static bool in; if (in) return; in = true; if (!JS_IsObject(fn)) { const char *q = "(() => new Error().stack)"; fn = JS_Eval(c, q, strlen(q), "prof", 0); } JSValue e = JS_UNDEFINED, k = JS_Call(c, fn, JS_UNDEFINED, 0, NULL); in = false; const char *z = JS_ToCString(c, k);
+static void sample(JSContext *c) { double t = now_ms(); static double least; static int from; if (!least) { const char *q = strstr(query, "&prof="); least = q ? atof(q + 6) : 60; q = strstr(query, "&proffrom="); from = q ? atoi(q + 10) : 0; } if (prof_frame < from) return; /* &proffrom=N: only from the Nth frame shown */ if (t - call_t < least || t - prof_t < 2) return; prof_t = t; static JSValue fn; static bool in; if (in) return; in = true; if (!JS_IsObject(fn)) { const char *q = "(() => new Error().stack)"; fn = JS_Eval(c, q, strlen(q), "prof", 0); } JSValue e = JS_UNDEFINED, k = JS_Call(c, fn, JS_UNDEFINED, 0, NULL); in = false; const char *z = JS_ToCString(c, k);
     if (z) { fprintf(prof, "%.0f@%d|", t - call_t, prof_frame); int lines = 0; for (const char *q = z; *q && lines < 7; q++) { if (*q == '\n') { lines++; fputc(';', prof); } else fputc(*q, prof); } fputc('\n', prof); JS_FreeCString(c, z); } JS_FreeValue(c, k); JS_FreeValue(c, e); }
 static int watchdog(JSContext *c, void *o) { if (prof) sample(c); if (!hang_ms || now_ms() - call_t < hang_ms) return 0; call_t = now_ms(); say("watchdog:"); return 1; }
 static void jobs(JSRuntime *rt) { JSContext *c; int r; call_t = now_ms(); while ((r = JS_ExecutePendingJob(rt, &c))) { if (r < 0) report(c, "promise job"); } }
@@ -744,7 +764,15 @@ static void game(void *arg) {
     JS_SetPropertyStr(c, bp, "close", JS_NewCFunction(c, js_bitmap_close, "close", 0)); JS_SetPropertyStr(c, bp, "pixels", JS_NewCFunction(c, js_bitmap_pixels, "pixels", 0)); JS_SetClassProto(c, bitmap_id, bp);
     JS_SetPropertyFunctionList(c, gl, gl_functions, sizeof gl_functions / sizeof *gl_functions);
     static const JSCFunctionListEntry fns[] = {E("read", js_read, 1), E("size", js_size, 1), E("write", js_write, 2), E("text", js_text, 1), E("bytes", js_bytes, 1), E("gunzip", js_gunzip, 1), E("inflate", js_inflate, 4), E("bitmap", js_bitmap, 4), E("decode", js_decode, 2),
-        E("decoded", js_decoded, 1), E("artFrame", js_art_frame, 4), E("pad", js_pad, 0), E("now", js_now, 0), E("print", js_print, 1), E("quit", js_quit, 0), E("run", js_run, 2), E("strokePrefix", js_stroke_prefix, 8), E("qbcTidy", js_qbc_tidy, 0), E("stats", js_stats, 0), E("bitmapBytes", js_bitmaps, 0), E("fill", js_fill, 11), E("blit", js_blit, 15), E("rgb555", js_rgb555, 2), E("alpha555", js_alpha555, 3), E("sprite", js_sprite, 15), E("stage2", js_stage2, 14), E("stage2Run", js_stage2_run, 0), E("skyTiles", js_sky_tiles, 3), E("skyRows", js_sky_rows, 7), E("project1", js_project1, 3), E("stage1", js_stage1, 9), E("stage1Run", js_stage1_run, 0), E("skyLayer", js_sky_layer, 7), E("skyPatch", js_sky_patch, 3), E("tint", js_tint, 2), E("cloud", js_cloud, 10), E("panorama", js_panorama, 5), E("overlay", js_overlay, 4), E("canyon", js_canyon, 5), E("canyonWide", js_canyon_wide, 8), E("springs", js_springs, 5), E("gc", js_gc, 0), E("skyPlan", js_sky_plan, 8), E("planDecode", js_plan_decode, 4), E("beamRow", js_beam_row, 5), E("box", js_box, 1), E("boxPixels", js_box_pixels, 6), E("used", js_used, 1), E("quadVerts", js_quad_verts, 14), E("quadRun", js_quad_run, 8), E("motion", js_motion, 3), E("shares", js_shares, 5), E("soundDecode", js_sound_decode, 2), E("soundPitch", js_sound_pitch, 3), E("soundPeek", js_sound_peek, 3), E("play", js_play, 9), E("gain", js_gain, 3), E("stop", js_stop, 1), E("ended", js_ended, 0), E("atime", js_atime, 0), E("voices", js_voices, 0), E("font", js_font, 1), E("glyphs", js_text_shape, 6), E("ink", js_ink, 10), E("unmultiply", js_unmultiply, 2), E("mips", js_mips, 9), E("arc", js_arc, 6), E("arcBlocks", js_arc_blocks, 1), E("differ", js_differ, 2), E("shape", js_shape, 7), E("polygon", js_polygon, 4), E("side", js_side, 8), E("picture", js_picture, 12), E("stain", js_stain, 13), E("alpha", js_alpha, 1), E("feather", js_feather, 5), E("rle3", js_rle3, 3), E("weather2", js_weather2, 10), E("readAsync", js_read_async, 4), E("gunzipAsync", js_gunzip_async, 2), E("saveGz", js_save_gz, 3), E("ki1Rows", js_ki1_rows, 5), E("ki2Draw", js_ki2_draw, 5), E("cloudShift", js_cloud_shift, 4), E("tone", js_tone, 2), E("texture", js_texture, 4), E("quad", js_quad, 13), E("quads", js_quads, 6), E("path", js_path, 9), E("pour", js_pour, 13), E("clip", js_clip, 8), E("layer", js_layer, 6), E("cut", js_cut, 6), E("fire", js_fire, 6), E("base64", js_base64, 1), E("sky", js_sky, 11), E("blur", js_blur, 4), E("warp", js_warp, 13)};
+        E("decoded", js_decoded, 1), E("artFrame", js_art_frame, 4), E("pad", js_pad, 0), E("now", js_now, 0), E("print", js_print, 1), E("quit", js_quit, 0), E("run", js_run, 2), E("strokePrefix", js_stroke_prefix, 8), E("qbcTidy", js_qbc_tidy, 0), E("stats", js_stats, 0), E("mem", js_mem, 0), E("memParts", js_mem_parts, 0)
+#ifdef QJS_REFERRERS
+        , E("debugPath", js_debug_path, 1)
+#endif
+        
+#ifdef MEMTRACE
+        , E("bigAllocs", js_big_allocs, 0)
+#endif
+        , E("bitmapBytes", js_bitmaps, 0), E("fill", js_fill, 11), E("blit", js_blit, 15), E("rgb555", js_rgb555, 2), E("alpha555", js_alpha555, 3), E("sprite", js_sprite, 15), E("stage2", js_stage2, 14), E("stage2Run", js_stage2_run, 0), E("skyTiles", js_sky_tiles, 3), E("skyRows", js_sky_rows, 7), E("project1", js_project1, 3), E("stage1", js_stage1, 9), E("stage1Run", js_stage1_run, 0), E("skyLayer", js_sky_layer, 7), E("skyPatch", js_sky_patch, 3), E("tint", js_tint, 2), E("cloud", js_cloud, 10), E("panorama", js_panorama, 5), E("overlay", js_overlay, 4), E("canyon", js_canyon, 5), E("canyonWide", js_canyon_wide, 8), E("springs", js_springs, 5), E("gc", js_gc, 0), E("skyPlan", js_sky_plan, 8), E("planDecode", js_plan_decode, 4), E("beamRow", js_beam_row, 5), E("box", js_box, 1), E("boxPixels", js_box_pixels, 6), E("used", js_used, 1), E("quadVerts", js_quad_verts, 14), E("quadRun", js_quad_run, 8), E("motion", js_motion, 3), E("shares", js_shares, 5), E("soundDecode", js_sound_decode, 2), E("soundPitch", js_sound_pitch, 3), E("soundPeek", js_sound_peek, 3), E("play", js_play, 9), E("gain", js_gain, 3), E("stop", js_stop, 1), E("ended", js_ended, 0), E("atime", js_atime, 0), E("voices", js_voices, 0), E("font", js_font, 1), E("glyphs", js_text_shape, 6), E("ink", js_ink, 10), E("unmultiply", js_unmultiply, 2), E("mips", js_mips, 9), E("arc", js_arc, 6), E("arcBlocks", js_arc_blocks, 1), E("differ", js_differ, 2), E("shape", js_shape, 7), E("polygon", js_polygon, 4), E("side", js_side, 8), E("picture", js_picture, 12), E("stain", js_stain, 13), E("alpha", js_alpha, 1), E("feather", js_feather, 5), E("rle3", js_rle3, 3), E("weather2", js_weather2, 10), E("readAsync", js_read_async, 4), E("gunzipAsync", js_gunzip_async, 2), E("saveGz", js_save_gz, 3), E("ki1Rows", js_ki1_rows, 5), E("ki2Draw", js_ki2_draw, 5), E("workStats", js_work_stats, 0), E("cloudShift", js_cloud_shift, 4), E("tone", js_tone, 2), E("texture", js_texture, 4), E("quad", js_quad, 13), E("quads", js_quads, 6), E("path", js_path, 9), E("pour", js_pour, 13), E("clip", js_clip, 8), E("layer", js_layer, 6), E("cut", js_cut, 6), E("fire", js_fire, 6), E("base64", js_base64, 1), E("sky", js_sky, 11), E("blur", js_blur, 4), E("warp", js_warp, 13)};
     JS_SetPropertyFunctionList(c, x, fns, sizeof fns / sizeof *fns);
     JS_SetPropertyStr(c, x, "gl", gl); JS_SetPropertyStr(c, x, "query", JS_NewString(c, query)); JS_SetPropertyStr(c, x, "width", JS_NewInt32(c, W)); JS_SetPropertyStr(c, x, "height", JS_NewInt32(c, H));
     JS_SetPropertyStr(c, x, "maxFrames", JS_NewInt32(c, max_frames)); JS_SetPropertyStr(c, g, "nx", x);
@@ -783,7 +811,7 @@ static void game(void *arg) {
             usleep(200);
 #endif
         } if (d > slow) slow = d;
-        gfx_present(); count++; prof_frame = count; if (count == 1 && t_main > 0) { say("start: first picture %.0f ms", now_ms() - t_main); t_main = -1; } { static int frames_shown; if (++frames_shown == 240) qbc_tidy(); } { double q = now_ms(); if (q - shown > 25) late++; shown = q; }   // qbc_tidy: once, 4 s in
+        gfx_present(); count++; prof_frame++; if (count == 1 && t_main > 0) { say("start: first picture %.0f ms", now_ms() - t_main); t_main = -1; } { static int frames_shown; if (++frames_shown == 240) qbc_tidy(); } { double q = now_ms(); if (q - shown > 25) late++; shown = q; }   // qbc_tidy: once, 4 s in
         static double every; if (!every) { const char *q = strstr(query, "&statms="); every = q ? atof(q + 8) : 5000; if (every < 100) every = 5000; }   // the stats line: every 5 s, or &statms=N
         if (now_ms() - t0 >= every) { char b[300]; gfx_stats(b, sizeof b); JSMemoryUsage m = {0}; static int lines; if (lines++ % 12 == 0) JS_ComputeMemoryUsage(rt, &m);   // walks every object: now and then
             say("[%6.1f] %.1f fps, script %.2f ms (max %.1f, %d over 16.6), %d late, js %.0f MB, bitmaps %.0f MB, %s", now_ms() / 1000, count * 1000 / (now_ms() - t0), busy / count, slow, over, late, m.memory_used_size / 1048576., bitmap_bytes / 1048576., b);

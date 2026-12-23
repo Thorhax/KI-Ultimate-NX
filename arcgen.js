@@ -175,5 +175,12 @@ for (const a0 of leaders) {
 if (bad) throw Error(bad + ' blocks have another length than in ' + G + '.js');
 out.push(`const ArcBlock arc_${G}_blocks[] = {` + leaders.map((a) => `{${((a - BASE) >>> 2)}, b${(a >>> 0).toString(16)}}`).join(',') + '};');
 out.push(`const int arc_${G}_count = ${leaders.length};`);
+// The CPU opponent's AI (js/engine/gen/ai-kiN.js, the game's tools/build-native-arcade-ai.js): blocks copied line for line from
+// kiN.js, plus a few stubs of its own. A block whose line is the same as kiN.js's is the same as the C block here: 1, C runs it.
+// Its own stubs: 2, the script runs them. 0: not in the AI (reaching it stops the AI, as the script does).
+{ const aiFile = path.join(KU, 'js', 'engine', 'gen', 'ai-' + G + '.js'), lines = new Map([...js.matchAll(/^T\[(\d+)\] = .*$/gm)].map((m) => [+m[1], m[0]]));
+  const ai = fs.existsSync(aiFile) ? [...fs.readFileSync(aiFile, 'utf8').matchAll(/^T\[(\d+)\] = .*$/gm)].map((m) => [+m[1], lines.get(+m[1]) === m[0] ? 1 : 2]) : [];
+  out.push(`const int arc_${G}_ai[] = {0` + ai.map(([i, k]) => `,${i * 4 + k}`).join('') + `};`, `const int arc_${G}_ai_count = ${ai.length};`);
+  console.log(G, 'AI:', ai.filter((x) => x[1] === 1).length, 'blocks in C,', ai.filter((x) => x[1] === 2).length, 'its own (script)'); }
 fs.writeFileSync(OUT, out.join('\n') + '\n');
 console.log(G, leaders.length, 'blocks ->', OUT, fs.statSync(OUT).size, 'bytes');

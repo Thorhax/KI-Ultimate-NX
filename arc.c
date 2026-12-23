@@ -8,6 +8,7 @@
 #include "arc.h"
 
 extern const ArcBlock arc_ki1_blocks[], arc_ki2_blocks[]; extern const int arc_ki1_count, arc_ki2_count;
+extern const int arc_ki1_ai[], arc_ki2_ai[], arc_ki1_ai_count, arc_ki2_ai_count;   // the AI's blocks: index * 4 + (1 C, 2 script), after a 0
 static ArcFn *tables[3]; static int table_len[3];
 enum { CODE1 = 0x33880, CODE2 = 0x2FC00 };
 static ArcFn *table(int game) {
@@ -131,8 +132,11 @@ JSValue js_arc(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
     out_(&X); h.st[S_N] = left; h.st[S_REASON] = reason; h.st[S_NPC] = (int32_t)npc; JS_FreeValue(c, h.cb);
     return JS_NewInt32(c, (int32_t)pc);
 }
-// arcBlocks(game) -> ArrayBuffer: 1 where the C has a block (compared with the script's at start)
+// arcBlocks(game[, ai]) -> ArrayBuffer: 1 where the C has a block (compared with the script's at start). With ai: the CPU
+// opponent's program, 1 where its block is the C block, 2 where it has its own (the script runs it), 0 not in it
 JSValue js_arc_blocks(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
     int32_t game; JS_ToInt32(c, &game, v[0]); if (game != 1 && game != 2) return JS_UNDEFINED; ArcFn *T = table(game); int len = table_len[game];
+    if (n > 1 && JS_ToBool(c, v[1])) { const int *l = game == 1 ? arc_ki1_ai : arc_ki2_ai; int k = game == 1 ? arc_ki1_ai_count : arc_ki2_ai_count; uint8_t *b = calloc(len, 1);
+        for (int i = 1; i <= k; i++) { int x = l[i], j = x >> 2; if (j >= 0 && j < len) b[j] = (x & 3) == 1 && T[j] ? 1 : 2; } JSValue r = JS_NewArrayBufferCopy(c, b, len); free(b); return r; }
     uint8_t *b = malloc(len); for (int i = 0; i < len; i++) b[i] = T[i] != NULL; JSValue r = JS_NewArrayBufferCopy(c, b, len); free(b); return r;
 }

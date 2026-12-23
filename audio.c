@@ -41,7 +41,9 @@ void sound_pitch(Sound *o, const Sound *s, double ratio) {   // dcs.js DCS.pitch
         prev = best; for (int c = 0; c < ch; c++) for (int k = 0; k < N && o2 + k < len; k++) y[(o2 + k) * ch + c] += AT(c, best + k * ratio) * (!g && k < H ? 1 : w[k]); }
     int16_t *p = malloc(2L * len * ch + 2); for (long i = 0; i < (long)len * ch; i++) p[i] = y[i] > 32767 ? 32767 : y[i] < -32768 ? -32768 : (int16_t)y[i]; free(w); free(y); o->ch = ch; o->rate = sr; o->len = len; o->pcm = p; }
 void sound_ref(Sound *s) { __atomic_add_fetch(&s->refs, 1, __ATOMIC_RELAXED); }
-void sound_unref(Sound *s) { if (!__atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL)) { free(s->pcm); free(s); } }
+long sound_bytes;   // PCM held by live sounds (nx.memParts)
+void sound_count(Sound *s) { if (s && s->pcm) __atomic_add_fetch(&sound_bytes, 2L * s->len * s->ch, __ATOMIC_RELAXED); }
+void sound_unref(Sound *s) { if (!__atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL)) { if (s->pcm) __atomic_sub_fetch(&sound_bytes, 2L * s->len * s->ch, __ATOMIC_RELAXED); free(s->pcm); free(s); } }
 
 // ---- voices ----
 static void stop_(Voice *x) { if (ended_n < 512) ended[ended_n++] = x->id; x->on = false; sound_unref(x->s); }

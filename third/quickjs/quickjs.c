@@ -65387,6 +65387,38 @@ uintptr_t js_std_cmd(int cmd, ...) {
     return rv;
 }
 
+#ifdef QJS_REFERRERS
+/* (KI port, diagnostics only) JS_DebugPath: who holds an object, upward to a root */
+static JSGCObjectHeader *ref_t_; static int ref_hit_;
+static void ref_mark_(JSRuntime *rt, JSGCObjectHeader *gp) { if (gp == ref_t_) ref_hit_ = 1; }
+static void ref_desc_(JSContext *ctx, JSGCObjectHeader *gp, char *out, int n) {
+    char b1[64], b2[160];
+    switch (JS_GC_TYPE(gp)) {
+    case JS_GC_OBJ_TYPE_JS_OBJECT: { JSObject *p = (JSObject *)gp;
+        if (p->class_id == JS_CLASS_BYTECODE_FUNCTION && p->u.func.function_bytecode) { JSFunctionBytecode *b = p->u.func.function_bytecode;
+            snprintf(out, n, "closure %s (%s:%d)", JS_AtomGetStr(ctx, b1, sizeof b1, b->func_name), JS_AtomGetStr(ctx, b2, sizeof b2, b->filename), b->line_num); }
+        else snprintf(out, n, "object %s", JS_AtomGetStr(ctx, b1, sizeof b1, ctx->rt->class_array[p->class_id].class_name)); break; }
+    case JS_GC_OBJ_TYPE_FUNCTION_BYTECODE: { JSFunctionBytecode *b = (JSFunctionBytecode *)gp; snprintf(out, n, "bytecode %s (%s:%d)", JS_AtomGetStr(ctx, b1, sizeof b1, b->func_name), JS_AtomGetStr(ctx, b2, sizeof b2, b->filename), b->line_num); break; }
+    case JS_GC_OBJ_TYPE_SHAPE: snprintf(out, n, "shape"); break;
+    case JS_GC_OBJ_TYPE_VAR_REF: snprintf(out, n, "var_ref"); break;
+    case JS_GC_OBJ_TYPE_ASYNC_FUNCTION: snprintf(out, n, "async frame"); break;
+    case JS_GC_OBJ_TYPE_JS_CONTEXT: snprintf(out, n, "context"); break;
+    default: snprintf(out, n, "gc type %d", JS_GC_TYPE(gp)); } }
+JSValue JS_DebugPath(JSContext *ctx, JSValueConst v, int max) {
+    JSRuntime *rt = ctx->rt; if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT) return JS_NewString(ctx, "not an object");
+    JSGCObjectHeader *cur = (JSGCObjectHeader *)JS_VALUE_GET_OBJ(v); static JSGCObjectHeader *seen[512]; int ns = 0; static char out[24000]; int o = 0; char d[300];
+    for (int depth = 0; depth < max && o < (int)sizeof out - 1500; depth++) {
+        seen[ns++] = cur; ref_t_ = cur; JSGCObjectHeader *next = NULL; int count = 0; struct list_head *el;
+        o += snprintf(out + o, sizeof out - o, "\n%d held by:", depth);
+        list_for_each(el, &rt->gc_obj_list) { JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link); ref_hit_ = 0; mark_children(rt, gp, ref_mark_); if (!ref_hit_) continue;
+            count++; ref_desc_(ctx, gp, d, sizeof d); if (count <= 5) o += snprintf(out + o, sizeof out - o, " [%s]", d);
+            if (!next && JS_GC_TYPE(gp) != JS_GC_OBJ_TYPE_SHAPE) { int s = 0; for (int i = 0; i < ns; i++) if (seen[i] == gp) s = 1; if (!s) next = gp; } }
+        if (count > 5) o += snprintf(out + o, sizeof out - o, " (+%d)", count - 5);
+        if (!next) { o += snprintf(out + o, sizeof out - o, " -- no further holder (held from C, or the global object)"); break; }
+        ref_desc_(ctx, next, d, sizeof d); o += snprintf(out + o, sizeof out - o, "\n  -> %s", d); cur = next; if (ns == 512) break; }
+    return JS_NewString(ctx, out); }
+#endif
+
 #undef malloc
 #undef free
 #undef realloc

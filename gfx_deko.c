@@ -7,7 +7,7 @@
 #include <switch.h>
 #include <deko3d.h>
 #include "gfx.h"
-enum { FB = 3, FRAMES = 2, MAX_TEX = 8192, BLOCK = 16 << 20, STAGING = 24 << 20, VERTS = 6 << 20, CMD = 1 << 20, UBO = 1024 };
+enum { FB = 3, FRAMES = 2, MAX_TEX = 16384, BLOCK = 16 << 20, STAGING = 24 << 20, VERTS = 6 << 20, CMD = 1 << 20, UBO = 1024 };
 typedef struct { DkImage img; DkImageView view; int w, h, block; uint32_t off, size; bool used, linear, ready; } Tex;
 typedef struct Span { struct Span *next; uint32_t off, size; } Span;
 typedef struct { DkMemBlock mem; Span *free; } Block;
@@ -139,4 +139,5 @@ void gfx_draw(const GfxUniforms *u, const GfxState *s, int a, int b, const float
     memcpy((char *)dkMemBlockGetCpuAddr(fr[cur].verts) + fr[cur].vt, v, len); dkCmdBufBindVtxBuffer(C, 0, dkMemBlockGetGpuAddr(fr[cur].verts) + fr[cur].vt, len); dkCmdBufDraw(C, DkPrimitive_Triangles, n, 1, 0, 0); fr[cur].vt += len; st.draws++; st.verts += n;
 }
 void gfx_present(void) { bind(); submit(); dkQueuePresentImage(queue, chain, slot); slot = -1; static bool told; if (!told && dkQueueIsInErrorState(queue)) { told = true; deko_log(NULL, "queue", 99, "GPU fault: nothing is drawn from here on"); } cur = (cur + 1) % FRAMES; start(); gfx_clear(); }   // the page does not clear by itself, and a compressed target must be cleared before it is drawn on
+double gfx_block_mb(void) { double m = 0; for (int i = 0; i < block_n; i++) m += dkMemBlockGetSize(blocks[i].mem); return m / 1048576.; }
 void gfx_stats(char *b, int n) { snprintf(b, n, "draws %d verts %d uploads %d (%.1f MB) textures %d in %d blocks, stalls %d", st.draws, st.verts, st.uploads, st.bytes / 1048576., st.live, block_n, st.stalls); int live = st.live; memset(&st, 0, sizeof st); st.live = live; }

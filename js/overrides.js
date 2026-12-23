@@ -3,6 +3,43 @@
 (() => {
 'use strict';
 // the same pitch shift, done in C on a worker (audio.c); kept per sound as the game does
+// a fighter's move list for a stance (KINativeInputs.list: built from the program image, every entry frozen) is asked for on
+// most frames a button goes down, ~4 ms each time on the Switch: kept per KINativeInputs and stance while inputList gives the
+// same address in the same image (a private copy nothing writes). The motions in it were already kept (this.cache). ?nolistcache
+if (!/nolistcache/.test(nx.query)) { const list = KINativeInputs.prototype.list; KINativeInputs.prototype.list = function (stance) { const d = this.definition, p = d.inputList(stance), m = this.lists_ ||= new Map(), h = m.get(stance);
+  if (h && h[0] === p && h[1] === d.image) return h[2]; const r = list.call(this, stance); m.set(stance, [p, d.image, r]); return r; }; }
+// three.js stage scenes (a .three.json or .glb model: the Rift Sanctuary, in the Ultimate ladder's rotation) load three.js as an ES
+// module and draw with WebGL2, neither of which the port has: the fight failed to load. Such a stage is drawn as the image stage
+// its own layers make (the Rift Sanctuary's still, which the game shows while the scene loads), as a stage without a model is;
+// its floor is the scene's (in scene terms), so the fighters stand at an image stage's usual floor line in the picture.
+if (globalThis.KIModelStageClass && globalThis.KIVideoStage) { const pick = KIModelStageClass; class Still extends KIVideoStage { constructor(tex, d) { super(tex, { ...d, floor: undefined }); } }
+  globalThis.KIModelStageClass = (file) => { const C = pick(file); return C === globalThis.KIMeshStage ? C : Still; }; }
+// (Switch port) The texture cache frees GPU textures (trim) and decoded pictures (trimRam) by walking its whole map, least recently
+// used first, after every decode and upload. The map keeps every texture the session has used, and during a fight's preload every
+// new picture is pinned: a walk that frees nothing passes 10-17 thousand entries some 3000 times, and a fight's load grew from
+// 3 s to 50 s over a ladder. Each cache now keeps, least recently used first, just the entries a walk could free: texSet_ those
+// holding a texture, ramSet_ those holding an unpinned picture. entry() moves an entry to the end of those (the map's own order is
+// no longer used: relax() and dropMatching() go through all of it). An entry left with neither texture nor picture is let go when
+// its texture is freed (relax() did it only on the main menu): get() makes it again when it is next drawn. entry() is the game's
+// (js/render/textures.js) but for the order; tex stays a plain field (upload(), trim() and dropMatching() are where it is set and
+// cleared), picture and pins go through EP's accessors. ?oldtrim: as the game.
+if (globalThis.KITextures && !/oldtrim/.test(nx.query)) { const P = KITextures.prototype, upload = P.upload, drop = P.dropMatching;
+  const EP = { get bitmap() { return this.b_; }, set bitmap(v) { this.b_ = v; if (v && !this.p_) this.c_.ramSet_.add(this); else this.c_.ramSet_.delete(this); },
+    get pins() { return this.p_; }, set pins(v) { this.p_ = v; if (this.b_ && !v) this.c_.ramSet_.add(this); else this.c_.ramSet_.delete(this); } };
+  P.entry = function (url, fallback) { let e = this.map.get(url);
+    if (!e) { if (!this.texSet_) { this.texSet_ = new Set(); this.ramSet_ = new Set(); }
+      e = Object.create(EP); e.c_ = this; e.url = url; e.fallback = fallback; e.tex = null; e.b_ = null; e.size = 0; e.p_ = 0; e.dead = false; e.queued = false; e.wanted = false; e.promise = null; e.failed = false;
+      this.map.set(url, e); return e; }
+    if (fallback) e.fallback = fallback; if (e.tex) { this.texSet_.delete(e); this.texSet_.add(e); } if (e.b_ && !e.p_) { this.ramSet_.delete(e); this.ramSet_.add(e); } return e; };
+  P.upload = function (e) { const t = upload.call(this, e); if (e.tex && e.c_ === this) this.texSet_.add(e); return t; };
+  P.dropMatching = function (re) { const r = drop.call(this, re); if (this.texSet_) for (const e of this.texSet_) if (!e.tex) this.texSet_.delete(e); return r; };
+  P.trim = function (protect) { if (protect?.tex && protect.c_ === this) this.texSet_.add(protect);   // upload() trims as it makes protect's texture
+    if (this.bytes <= this.budget || !this.texSet_) return; this.gl.flush();
+    for (const e of this.texSet_) { if (this.bytes <= this.budget) break; if (e === protect) continue; this.gl.free(e.tex); this.bytes -= e.size; e.tex = null; this.texSet_.delete(e);
+      if (!e.bitmap && !e.promise && !e.pins && !e.queued) { e.dead = true; this.map.delete(e.url); } } };
+  P.trimRam = function (protect) { if (this.ramBytes <= this.ramBudget || !this.ramSet_) return;
+    for (const e of this.ramSet_) { if (this.ramBytes <= this.ramBudget) break; if (e === protect || e.queued) continue;
+      e.bitmap.close(); this.ramBytes -= e.size; e.bitmap = null; if (!e.tex && !e.promise) { e.dead = true; this.map.delete(e.url); } } }; }
 const shifted = new WeakMap(); KIDCS.pitched = (ctx, buf, ratio) => { let m = shifted.get(buf); if (!m) shifted.set(buf, m = new Map()); let b = m.get(ratio); if (!b) m.set(ratio, b = pitched_(buf, ratio)); return b; };
 const M = KINativeStageMotion, STRIDE = 153840;
 function frames(buffer) {
