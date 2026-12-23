@@ -93,6 +93,47 @@
   const rgb_ = (src, dst, head) => [head, `if(${src} instanceof Uint16Array)nx.rgb555(${src}.subarray(${src === 'src' ? 'base,base+76800' : '0,76800'}),${dst});else ` + head];
   (PATCH['js/game/arcade.js'] ||= []).push(rgb_('src', 'this.fb', 'for(let i=0;i<76800;i++){const v=src[base+i],p=i*4;this.fb[p]='));
   (PATCH['js/render/native-stage-motion.js'] ||= []).push(rgb_('pixels', 'rgba', 'for(let i=0;i<76800;i++){const v=pixels[i],p=i*4;rgba[p]='));
+  // a fight's texture set: the steps that each took a long frame (up to 1.2 s on the Switch) a frame apart, so the VS screen keeps
+  // moving; and no custom-art lookups (two regexps per texture) while no custom art folder is chosen
+  // The Ultimate ladder's portal art (ultimate-ladder.js portalArt: a spiral of 2100 glows, four 1920 x 1080 tears) took 1.6 s of canvas painting
+  // on the Switch at every visit of the ladder, after every fight. It is painted once and kept (one game's at a time, 40 MB), and its pixels
+  // are saved gzipped to native/portal<game>.gz on a worker; a later session reads and unpacks that on a worker and leaves the portal out
+  // for the few frames that takes. The file is keyed by the hash of ultimate-ladder.js. ?noportal: painted at every visit, as the game does;
+  // ?portalcheck: also paints it and compares with the file.
+  if (!/noportal/.test(nx.query)) {
+    let kept = null, fileKey = null;
+    const MAGIC = 0x3150494b, name = (game) => `native/portal${game}.gz`;
+    const keyOf = () => { if (fileKey) return fileKey; const t = nx.text(nx.read('js/ui/ultimate-ladder.js') || new ArrayBuffer(0)); let h = 0x811c9dc5; for (let i = 0; i < t.length; i++) h = Math.imul(h ^ t.charCodeAt(i), 16777619); return fileKey = h >>> 0; };
+    const drop = () => { if (kept?.art) { const a = kept.art; for (const t of [a.spiral, a.glow, a.shade, ...a.cracks]) kept.gl.free(t); } kept = null; };
+    // the file: magic, key, piece count, then width and height of each piece (u32), then the pieces' RGBA in order
+    const pack = (pieces) => { let n = 12 + pieces.length * 8; for (const p of pieces) n += p.px.length; const b = new Uint8Array(n), u = new DataView(b.buffer); u.setUint32(0, MAGIC, true); u.setUint32(4, keyOf(), true); u.setUint32(8, pieces.length, true);
+      let at = 12 + pieces.length * 8; pieces.forEach((p, i) => { u.setUint32(12 + i * 8, p.w, true); u.setUint32(16 + i * 8, p.h, true); b.set(p.px, at); at += p.px.length; }); return b; };
+    const unpack = (buf) => { if (!buf || buf.byteLength < 12) return null; const u = new DataView(buf), n = u.getUint32(8, true); if (u.getUint32(0, true) !== MAGIC || u.getUint32(4, true) !== keyOf() || n !== 7) return null;
+      const out = []; let at = 12 + n * 8; for (let i = 0; i < n; i++) { const w = u.getUint32(12 + i * 8, true), h = u.getUint32(16 + i * 8, true); if (at + w * h * 4 > buf.byteLength) return null; out.push({ w, h, px: new Uint8Array(buf, at, w * h * 4) }); at += w * h * 4; } return out; };
+    const paint = (gl, game, portalArt, pieces) => portalArt({ texture: (c) => { pieces?.push({ w: c.width, h: c.height, px: new Uint8Array(c.pixels.buffer, c.pixels.byteOffset, c.pixels.byteLength).slice() }); return gl.texture(c); } }, game);
+    const fromPieces = (gl, game, p) => { const tex = p.map(({ w, h, px }) => { const c = document.createElement('canvas'); c.width = w; c.height = h; c.pixels.set(px); return gl.texture(c); });
+      return { spiral: tex[0], glow: tex[1], shade: tex[2], cracks: tex.slice(3), base: { 1: '#07010a', 2: '#090100' }[game], kept_: true }; };
+    globalThis.portalArt_ = (gl, game, portalArt) => {
+      if (kept && kept.gl === gl && kept.game === game) return kept.art;
+      if (kept && kept.gl === gl) drop(); else kept = null;
+      const k = kept = { gl, game, art: null };
+      (async () => {
+        const raw = await readAsync_(name(game)); let p = null;
+        if (raw) { try { p = unpack(await gunzipAsync_(raw)); } catch { p = null; } }
+        if (kept !== k) return;
+        if (p) { k.art = fromPieces(gl, game, p); if (/portalcheck/.test(nx.query)) { const q = []; const a = paint({ texture: () => null, free: () => {} }, game, portalArt, q); nx.print('PORTALCHECK game ' + game + ': ' + q.map((x, i) => x.w + 'x' + x.h + ' ' + (x.w === p[i].w && x.h === p[i].h && nx.differ(x.px, p[i].px) === -1 ? 'same' : 'DIFFERENT')).join(', ')); } return; }
+        const pieces = []; const a = paint(gl, game, portalArt, pieces); a.kept_ = true; k.art = a;
+        nx.print('portal art ' + game + (await saveGz_(name(game), pack(pieces).buffer) ? ' saved' : ' not saved'));
+      })();
+      return null;
+    };
+    (PATCH['js/ui/ultimate-ladder.js'] ||= []).push(["function freeArt(gl, art) { if (!art) return;", "function freeArt(gl, art) { if (!art || art.kept_) return;"]);
+    (PATCH['js/ui/ultimate-ladder.js'] ||= []).push(["drawPortal(gl, this.art ||= portalArt(gl, me.game), level,", "if (this.art ||= portalArt_(gl, me.game, portalArt)) drawPortal(gl, this.art, level,"]);
+  }
+  globalThis.nextFrame_ = () => new Promise((ok) => requestAnimationFrame(() => ok()));
+  (PATCH['js/render/texture-source.js'] ||= []).push(["function blob(url){return sources[mode(url)]", "function blob(url){if(!sources.original.size&&!sources.upscale.size)return null;return sources[mode(url)]"]);
+  (PATCH['js/render/textures.js'] ||= []).push(["if(DS?.enabled)await DS.load(entries.map(e=>e.url));", "await nextFrame_();if(DS?.enabled)await DS.load(entries.map(e=>e.url));await nextFrame_();"]);
+  (PATCH['js/game/native-test.js'] ||= []).push(["this.textureLease=await this.app.tex.preload(", "await nextFrame_();this.textureLease=await this.app.tex.preload("]);
   (PATCH['js/render/native-ringout.js'] ||= []).push(rgb_('this.pixels', 'd', 'for(let i=0;i<76800;i++){const v=this.pixels[i],p=i*4;d[p]='), rgb_('this.pixels', 'd', 'for(let i=0;i<76800;i++){const c=this.pixels[i],p=i*4;d[p]='));
   // widescreen (Options, 1.0.4): the 3D stages draw 428 wide; the C loops (stages.js, stage.h) take the width (the KI2 bridge
   // stays 320 in the game too; the KI1 bridges' wide wall picture, backgroundWide, is the game's own)
