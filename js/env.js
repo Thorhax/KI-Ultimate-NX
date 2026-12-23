@@ -162,6 +162,8 @@ for (const n of ['HTMLSelectElement', 'HTMLInputElement', 'HTMLButtonElement', '
 
 // ---- pictures ----
 let decodeId = 0; const waiting = new Map();
+// a loose file read on a worker thread (the KI2 skies: 37-80 MB, a second of one frame on the Switch when read in place); null if it cannot be read
+let readId = 0x60000000; G.readAsync_ = (p) => new Promise((ok) => { const id = readId++; waiting.set(id, [ok, () => ok(null)]); if (!nx.readAsync(id, p)) { waiting.delete(id); ok(nx.read(p)); } });
 const finished = (id, b) => { const w = waiting.get(id); waiting.delete(id); if (b) w[0](b); else w[1](new Error('The source image could not be decoded.')); };
 const decodeImage = (buf) => new Promise((ok, no) => { waiting.set(++decodeId, [ok, no]); nx.decode(decodeId, buf); });
 G.ImageData = class ImageData { constructor(a, w, h) { if (typeof a === 'number') { this.width = a; this.height = w; this.data = new Uint8ClampedArray(a * w * 4); } else { this.data = a; this.width = w; this.height = h ?? a.length / 4 / w; } } };

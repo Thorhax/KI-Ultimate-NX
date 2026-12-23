@@ -12,7 +12,8 @@ function frames(buffer) {
 }
 // the KI2 skies: up to 94 MB of gzipped JSON each, repacked by sky.py into native/sky/<stage>.bin
 const VIEW = { H: Uint16Array, i: Int32Array, I: Uint32Array, B: Uint8Array };
-globalThis.skyFile_ = (url) => { const m = /kinst2\/stages\/(\d+)\/sky(?:-symbolic)?\.json\.gz$/.exec(url), b = m && nx.read(`native/sky/${m[1]}.bin`); if (!b) return null; const n = new DataView(b).getUint32(4, true), h = JSON.parse(nx.text(new Uint8Array(b, 8, n))), top = 8 + n;
+// the .bin is read on a worker thread (?syncsky: in place, in one frame)
+globalThis.skyFile_ = async (url) => { const m = /kinst2\/stages\/(\d+)\/sky(?:-symbolic)?\.json\.gz$/.exec(url), b = m && (/syncsky/.test(nx.query) ? nx.read(`native/sky/${m[1]}.bin`) : await readAsync_(`native/sky/${m[1]}.bin`)); if (!b) return null; const n = new DataView(b).getUint32(4, true), h = JSON.parse(nx.text(new Uint8Array(b, 8, n))), top = 8 + n;
   const part = ([t, at, z, u]) => { const T = VIEW[t]; return z === u ? new T(b, top + at, u / T.BYTES_PER_ELEMENT | 0) : new T(nx.inflate(b, top + at, z, u), 0, u / T.BYTES_PER_ELEMENT | 0); };
   for (const k in h) if (k !== 'frames' && Array.isArray(h[k])) h[k] = part(h[k]);
   const near = [], open = (f) => { if (near.includes(f)) return f.open_; if (near.length > 7) near.shift().open_ = null; near.push(f); return f.open_ = { base: part(f.b), spans: part(f.s) }; };   // the cameras last shown stay unpacked
