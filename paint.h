@@ -25,6 +25,18 @@ static inline void full_span(const Shape *s, float Y, int W, int *a, int *b) {
     float hw = s->w / 2, hh = s->h / 2, ay = fabsf(Y - (s->y + hh)), rm = fmaxf(fmaxf(s->r[0], s->r[1]), fmaxf(s->r[2], s->r[3])), L;
     if (ay <= hh - rm - 1) L = hw - 1; else if (ay <= hh - 1) L = hw - rm - 1; else return;
     L -= .01f; if (L < 0) return; float cx = s->x + hw; int lo = (int)ceilf(cx - L - .5f), hi = (int)floorf(cx + L - .5f); *a = lo < 0 ? 0 : lo; *b = hi > W - 1 ? W - 1 : hi; }
+// full_span, and with it [*oa, *ob]: the pixels where cover() may be more than 0 (0 for certain outside it). Each corner
+// counts with its own radius, so a circle's middle is sure too (full_span, by the largest corner, finds none in one); a
+// pixel of margin round both edges (a half is enough), so float rounding never decides. Blurred: no sure span, every pixel
+static inline void row_spans(const Shape *s, float Y, int W, int *a, int *b, int *oa, int *ob) {
+    *a = 1; *b = 0; *oa = 0; *ob = W - 1; if (s->blur > .5f) return; if (s->w <= 0 || s->h <= 0) { *oa = 1; *ob = 0; return; }
+    float hw = s->w / 2, hh = s->h / 2, cx = s->x + hw, dy = Y - (s->y + hh), ay = fabsf(dy), rl = dy < 0 ? s->r[0] : s->r[3], rr = dy < 0 ? s->r[1] : s->r[2];
+    if (rl < 0 || rr < 0) { full_span(s, Y, W, a, b); return; } if (ay >= hh + 1) { *oa = 1; *ob = 0; return; }
+    float ql = ay - hh + rl, qr = ay - hh + rr, ol = ql <= 0 ? hw + 1 : hw - rl + sqrtf(fmaxf(0, (rl + 1) * (rl + 1) - ql * ql)), or_ = qr <= 0 ? hw + 1 : hw - rr + sqrtf(fmaxf(0, (rr + 1) * (rr + 1) - qr * qr));
+    int A = (int)floorf(cx - fmaxf(ol, 0) - .51f), B = (int)ceilf(cx + fmaxf(or_, 0) - .49f); *oa = A < 0 ? 0 : A; *ob = B > W - 1 ? W - 1 : B;
+    if (ay > hh - 1) return;   // as cover(): sure only a pixel or more inside the straight edges
+    float sl = (ql <= 0 ? hw - 1 : hw - rl + sqrtf(fmaxf(0, (rl - 1) * (rl - 1) - ql * ql))) - .01f, sr = (qr <= 0 ? hw - 1 : hw - rr + sqrtf(fmaxf(0, (rr - 1) * (rr - 1) - qr * qr))) - .01f;
+    int lo = (int)ceilf(cx - sl - .5f), hi = (int)floorf(cx + sr - .5f); *a = lo < 0 ? 0 : lo; *b = hi > W - 1 ? W - 1 : hi; }
 static inline void over(uint8_t *d, const float *c, float k) {   // c: straight 0..255 rgb, 0..1 alpha
     float a = c[3] * k; if (a <= 0) return; float i = 1 - a; d[0] = c[0] * a + d[0] * i + .5f; d[1] = c[1] * a + d[1] * i + .5f; d[2] = c[2] * a + d[2] * i + .5f; d[3] = 255 * a + d[3] * i + .5f; }
 static void stops_at(const float *s, int n, float t, float *o) {   // s: n x {at, r, g, b, a}; mixed premultiplied, as browsers do
@@ -41,12 +53,12 @@ static void paint_shape(uint8_t *d, int W, int H, const Shape *s, const Shape *h
     float m = s->blur * 1.5f + 1; int x0 = fmaxf(0, floorf(s->x - m)), y0 = fmaxf(0, floorf(s->y - m)), x1 = fminf(W, ceilf(s->x + s->w + m)), y1 = fminf(H, ceilf(s->y + s->h + m)), kind = p[0], n = p[6]; const float *st = p + 7; float lx = p[4] - p[2], ly = p[5] - p[3], ll = lx * lx + ly * ly, c[4]; memcpy(c, st + 1, 16); float pre_[4 * 32], *pre = kind && n <= 32 ? pre_ : NULL; if (pre) stops_pre(st, n, pre);
     float *ux2 = kind == 2 && x1 > x0 ? malloc((size_t)(x1 - x0) * sizeof *ux2) : NULL; if (ux2) for (int x = x0; x < x1; x++) { float u = (x + .5f - p[2]) / fmaxf(p[4], .01f); ux2[x - x0] = u * u; }
     // per row: the shape's sure span (k 1 without the formula), the hole's (nothing to paint), a 0 deg linear gradient's colour (t is the same along the row)
-    float a = st[0], z = st[(n - 1) * 5], rfx = fmaxf(p[4], .01f), rfy = fmaxf(p[5], .01f); for (int y = y0; y < y1; y++) { float Y = y + .5f; int sa, sb, ha = 1, hb = 0; full_span(s, Y, W, &sa, &sb); if (hole) full_span(hole, Y, W, &ha, &hb); bool rowc = kind == 1 && lx == 0, done = false; float ry_ = kind == 2 ? (Y - p[3]) / rfy : 0;
+    float a = st[0], z = st[(n - 1) * 5], rfx = fmaxf(p[4], .01f), rfy = fmaxf(p[5], .01f); for (int y = y0; y < y1; y++) { float Y = y + .5f; int sa, sb, pa, pb, ha = 1, hb = 0, u0, u1; row_spans(s, Y, W, &sa, &sb, &pa, &pb); if (hole) row_spans(hole, Y, W, &ha, &hb, &u0, &u1); int xs = pa > x0 ? pa : x0, xe = pb + 1 < x1 ? pb + 1 : x1; bool rowc = kind == 1 && lx == 0, done = false; float ry_ = kind == 2 ? (Y - p[3]) / rfy : 0;
       if (!kind && !hole && !keep && c[3] == 1 && sa <= sb) { int fa = sa > x0 ? sa : x0, fb = sb < x1 - 1 ? sb : x1 - 1; if (fa <= fb) {   // one opaque colour over its sure span: what over() gives at k 1, a 1
           uint8_t v[4] = {(uint8_t)(c[0] + .5f), (uint8_t)(c[1] + .5f), (uint8_t)(c[2] + .5f), (uint8_t)(255 + .5f)}; uint32_t u; memcpy(&u, v, 4); uint8_t *q = d + ((size_t)y * W + fa) * 4; for (int x = fa; x <= fb; x++, q += 4) memcpy(q, &u, 4);
-          for (int x = x0; x < x1; x++) { if (x == fa) { x = fb; continue; } float X = x + .5f, k = cover(s, X, Y); if (k <= 0) continue; over(d + ((size_t)y * W + x) * 4, c, k); } continue; } }
+          for (int x = xs; x < xe; x++) { if (x >= fa && x <= fb) { x = fb; continue; } float X = x + .5f, k = cover(s, X, Y); if (k <= 0) continue; over(d + ((size_t)y * W + x) * 4, c, k); } continue; } }
       float lk = -1; uint32_t lin = 0, lout = 0;   // the last pixel over() made: its cover, what was under it, the answer (c the same)
-      for (int x = x0; x < x1; x++) { if (x >= ha && x <= hb) { x = hb; continue; } float X = x + .5f, k = x >= sa && x <= sb ? 1 : cover(s, X, Y); if (k <= 0) continue; if (hole) k *= 1 - cover(hole, X, Y); if (keep) k *= cover(keep, X, Y); if (k <= .002f) continue;
+      for (int x = xs; x < xe; x++) { if (x >= ha && x <= hb) { x = hb; continue; } float X = x + .5f, k = x >= sa && x <= sb ? 1 : cover(s, X, Y); if (k <= 0) continue; if (hole) k *= 1 - cover(hole, X, Y); if (keep) k *= cover(keep, X, Y); if (k <= .002f) continue;
         if (kind && !(rowc && done)) { done = true; lk = -1; float t; if (kind == 1) t = ll > 0 ? ((X - p[2]) * lx + (Y - p[3]) * ly) / ll : 0; else { float u2; if (ux2) u2 = ux2[x - x0]; else { float u = (X - p[2]) / rfx; u2 = u * u; } t = sqrtf(u2 + ry_ * ry_); } if (p[1] && z > a) t = a + fmodf(fmodf(t - a, z - a) + z - a, z - a); if (pre) stops_fast(st, pre, n, t, c); else stops_at(st, n, t, c); }
         uint8_t *q = d + ((size_t)y * W + x) * 4; uint32_t in; memcpy(&in, q, 4); if (k == lk && in == lin) { memcpy(q, &lout, 4); continue; } over(q, c, k); lk = k; lin = in; memcpy(&lout, q, 4); } } free(ux2); }
 static void paint_polygon(uint8_t *d, int W, int H, const float *p, int n) {   // keeps what is inside; 4 x 4 samples a pixel

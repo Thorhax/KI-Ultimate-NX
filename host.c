@@ -6,6 +6,7 @@
 #include <malloc.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <stdarg.h>
 #include <math.h>
 #include <time.h>
@@ -59,10 +60,33 @@ static void full(char *p, size_t n, const char *name) { snprintf(p, n, "%s/%s", 
 typedef struct { uint64_t hash, off; uint32_t size, zero; } PakFile; static struct { FILE *f; uint32_t n; PakFile *l; uint64_t id; } paks[2];   // id: the pack's size and time (qbc.bin keys)
 enum { PB = 256 << 10, PBN = 24 }; static struct { int pak; int64_t at; uint32_t used; int len; uint8_t *b; } pb[PBN]; static uint32_t pb_clock;
 #include <sys/statvfs.h>
-static void pak_open(void) { struct statvfs vf; if (!statvfs(root, &vf)) say("free space: %.1f GB", (double)vf.f_bavail * vf.f_frsize / 1e9); static const char *names[] = {"game.pak", "arcade.pak"}; for (int i = 0; i < 2; i++) { char p[300]; full(p, sizeof p, names[i]); FILE *f = fopen(p, "rb"); if (!f) continue; setvbuf(f, NULL, _IONBF, 0); uint32_t h[4]; if (fread(h, 1, 16, f) != 16 || memcmp(h, "KIPK", 4)) { fclose(f); continue; }
-        paks[i].l = malloc(h[1] * sizeof(PakFile)); if (fread(paks[i].l, sizeof(PakFile), h[1], f) != h[1]) { fclose(f); continue; } { struct stat st; paks[i].id = fstat(fileno(f), &st) ? 0 : (uint64_t)st.st_size * 0x9e3779b97f4a7c15ull ^ (uint64_t)st.st_mtime; } paks[i].f = f; paks[i].n = h[1]; say("%s: %u files", names[i], h[1]); } }
-static PakFile *pak_find1(const char *s, int *pak) { uint64_t x = 0xcbf29ce484222325ull; for (; *s; s++) x = (x ^ (uint8_t)*s) * 0x100000001b3ull;
-    for (int i = 0; i < 2; i++) { uint32_t a = 0, b = paks[i].n; while (a < b) { uint32_t m = (a + b) / 2; if (paks[i].l[m].hash < x) a = m + 1; else b = m; } if (a < paks[i].n && paks[i].l[a].hash == x) { *pak = i; return &paks[i].l[a]; } } return NULL; }
+static const char *pak_names[] = {"game.pak", "arcade.pak"};
+static void pak_open1(int i) { char p[300]; full(p, sizeof p, pak_names[i]); FILE *f = fopen(p, "rb"); if (!f) return; setvbuf(f, NULL, _IONBF, 0); uint32_t h[4]; if (fread(h, 1, 16, f) != 16 || memcmp(h, "KIPK", 4)) { fclose(f); return; }
+    PakFile *l = malloc(h[1] * sizeof(PakFile)); if (!l || fread(l, sizeof(PakFile), h[1], f) != h[1]) { free(l); fclose(f); return; } { struct stat st; paks[i].id = fstat(fileno(f), &st) ? 0 : (uint64_t)st.st_size * 0x9e3779b97f4a7c15ull ^ (uint64_t)st.st_mtime; } paks[i].l = l; paks[i].f = f; paks[i].n = h[1]; }
+// arcade.pak holds arcade/... only (pack.py), and its index is 5 MB (~200k files: ~100 ms on the Switch's SD card, which
+// serves one reader at a time): read on a thread once the first picture is up, as nothing before it needs arcade/ files; a
+// lookup of an arcade/ name before then reads it there and then (?pakwait: at start, before the scripts)
+static int pak1_ready; static bool pak1_async, pak1_said, pak1_tried;
+static void qbc_wait(int st);
+static void pak1_body(void) { qbc_wait(2); pak_open1(1); __atomic_store_n(&pak1_ready, 1, __ATOMIC_RELEASE); }
+#ifdef __SWITCH__
+static Thread pak1_th; static void pak1_thread(void *a) { pak1_body(); }
+static void pak1_start(void) { if (pak1_tried) return; pak1_tried = true; if (R_FAILED(threadCreate(&pak1_th, pak1_thread, NULL, NULL, 0x10000, 0x2C, 2))) { pak_open1(1); return; } pak1_async = true; if (R_FAILED(threadStart(&pak1_th))) { threadClose(&pak1_th); pak1_async = false; pak_open1(1); } }
+#else
+static void *pak1_thread(void *a) { pak1_body(); return NULL; }
+static void pak1_start(void) { if (pak1_tried) return; pak1_tried = true; pthread_t t; pak1_async = true; if (pthread_create(&t, NULL, pak1_thread, NULL)) { pak1_async = false; pak_open1(1); } else pthread_detach(t); }
+#endif
+static void pak1_wait(void) { if (!pak1_tried) { pak1_tried = true; pak_open1(1); if (strstr(query, "startlog")) say("start: arcade.pak's index read for a lookup"); } if (pak1_async && !__atomic_load_n(&pak1_ready, __ATOMIC_ACQUIRE)) { double t = now_ms(); while (!__atomic_load_n(&pak1_ready, __ATOMIC_ACQUIRE)) {
+#ifdef __SWITCH__
+        svcSleepThread(100000);
+#else
+        usleep(100);
+#endif
+        } if (strstr(query, "startlog")) say("start: waited %.1f ms for arcade.pak's index", now_ms() - t); }
+    if (!pak1_said) { pak1_said = true; if (paks[1].n) say("%s: %u files", pak_names[1], paks[1].n); } }
+static void pak_open(void) { struct statvfs vf; if (!statvfs(root, &vf)) say("free space: %.1f GB", (double)vf.f_bavail * vf.f_frsize / 1e9); pak_open1(0); if (paks[0].n) say("%s: %u files", pak_names[0], paks[0].n); if (strstr(query, "pakwait")) pak1_wait(); }
+static PakFile *pak_find1(const char *s, int *pak) { bool arc = !strncasecmp(s, "arcade/", 7); uint64_t x = 0xcbf29ce484222325ull; for (; *s; s++) x = (x ^ (uint8_t)*s) * 0x100000001b3ull;
+    for (int i = 0; i < 2; i++) { if (i == 1) { if (!arc) break; pak1_wait(); } uint32_t a = 0, b = paks[i].n; while (a < b) { uint32_t m = (a + b) / 2; if (paks[i].l[m].hash < x) a = m + 1; else b = m; } if (a < paks[i].n && paks[i].l[a].hash == x) { *pak = i; return &paks[i].l[a]; } } return NULL; }
 static PakFile *pak_find(const char *s, int *pak) { PakFile *f = pak_find1(s, pak); if (f || !paks[0].n) return f; char l[768]; int i = 0; for (; s[i] && i < 767; i++) l[i] = s[i] >= 'A' && s[i] <= 'Z' ? s[i] + 32 : s[i]; l[i] = 0; return pak_find1(l, pak); }
 static size_t pak_read0(int pak, int64_t at, uint8_t *d, size_t len) { size_t got = 0; if (len >= PB) { fseeko(paks[pak].f, at, SEEK_SET); return fread(d, 1, len, paks[pak].f); }
     while (got < len) { int64_t o = (at + got) / PB * PB; int k = 0; for (int i = 0; i < PBN; i++) { if (pb[i].b && pb[i].pak == pak && pb[i].at == o) { k = i; goto have; } if (pb[i].used < pb[k].used) k = i; }
@@ -180,6 +204,7 @@ static pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t 
 static void decode(Job *j) { int k;
     if (j->kind == 1) { Sound *s = calloc(1, sizeof *s); s->refs = 1; if (sound_decode(s, j->in, j->len)) { j->snd = s; sound_count(s); } else free(s); free(j->in); j->in = NULL; return; }
     if (j->kind == 3) { FILE *f = fopen((char *)j->in, "rb"); free(j->in); j->in = NULL; j->out = NULL; size_t want = j->len; j->len = 0; if (!f) return; setvbuf(f, NULL, _IONBF, 0);
+        if (want == SIZE_MAX) { if (fseeko(f, 0, SEEK_END)) { fclose(f); return; } int64_t e = ftello(f); if (e < 0) { fclose(f); return; } e -= (int64_t)j->ratio; want = e > 0 ? (size_t)e : 0; rewind(f); }   // a whole file: its size found here
         if (j->ratio > 0 && fseeko(f, (int64_t)j->ratio, SEEK_SET)) { fclose(f); return; } uint8_t *d = malloc(want + 1); if (d) { j->len = fread(d, 1, want, f); j->out = d; } fclose(f); return; }
     if (j->kind == 6) { char *path = (char *)j->out; j->out = NULL; size_t n = j->len; j->len = 0; char tmp[800]; snprintf(tmp, sizeof tmp, "%s.new", path); FILE *f = fopen(tmp, "wb"); z_stream z = {0};
         if (f && deflateInit2(&z, 1, Z_DEFLATED, 31, 8, Z_DEFAULT_STRATEGY) == Z_OK) { uint8_t *o = malloc(1 << 20); int r = Z_OK; z.next_in = j->in; z.avail_in = (uInt)n; bool ok = o != NULL;
@@ -201,7 +226,11 @@ static void *worker(void *a) { work(); return NULL; }
 static void push(Job *j) { j->next = NULL; LOCK; *todo_end = j; todo_end = &j->next; UNLOCK; WAKE; }
 static JSValue js_read_async(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // readAsync(id, name[, offset, length]): read on a decode worker; decoded() hands back an ArrayBuffer or null. false: not there
     const char *s = JS_ToCString(c, v[1]); if (!s) return JS_EXCEPTION; int pak; PakFile *k = pak_find(s, &pak); char p[768]; full(p, sizeof p, s); JS_FreeCString(c, s); struct stat st; int64_t size;
-    if (k) size = k->size; else if (stat(p, &st) || !S_ISREG(st.st_mode)) return JS_FALSE; else size = st.st_size;
+    // a loose file: no stat here (milliseconds on the Switch's SD card, 13 in one frame of the main menu's music): the worker
+    // finds a whole file's size, and its read stops at the end of a piece's; not there: null
+    if (!k) { int64_t off = 0, len = -1; if (n > 2 && !JS_IsUndefined(v[2])) JS_ToInt64(c, &off, v[2]); if (n > 3 && !JS_IsUndefined(v[3])) JS_ToInt64(c, &len, v[3]); if (off < 0) off = 0;
+        Job *j = calloc(1, sizeof *j); JS_ToInt32(c, &j->id, v[0]); j->len = len < 0 ? SIZE_MAX : (size_t)len; j->ratio = (double)off; j->kind = 3; j->in = (uint8_t *)strdup(p); push(j); return JS_TRUE; }
+    (void)st; size = k->size;
     int64_t off = 0, len = size; if (n > 2) JS_ToInt64(c, &off, v[2]); if (n > 3 && !JS_IsUndefined(v[3])) JS_ToInt64(c, &len, v[3]); if (off < 0) off = 0; if (off > size) off = size; if (len < 0 || len > size - off) len = size - off;
     Job *j = calloc(1, sizeof *j); JS_ToInt32(c, &j->id, v[0]); j->len = (size_t)len; if (k) { j->kind = 4; j->w = pak; j->ratio = (double)(k->off + off); } else { j->kind = 3; j->ratio = (double)off; j->in = (uint8_t *)strdup(p); } push(j); return JS_TRUE; }
 static JSValue js_save_gz(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // saveGz(id, name, buffer): gzip (level 1) and write on a decode worker, by way of name.new; decoded() hands back true or false
@@ -331,15 +360,54 @@ static JSValue js_shares(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
 static const Shape *shape_of(JSContext *c, JSValueConst v, Shape *s) { size_t l; float *f = JS_IsObject(v) ? (float *)bytes_of(c, v, &l) : NULL; if (!f) return NULL; memcpy(s, f, sizeof *s); return s; }
 static JSValue js_shape(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // shape(dst, w, h, shape, hole | null, keep | null, paint): Float32Arrays as in paint.h
     size_t l; uint8_t *d = bytes_of(c, v[0], &l); Shape a, b, k; const Shape *s = shape_of(c, v[3], &a), *h = shape_of(c, v[4], &b), *q = shape_of(c, v[5], &k); float *p = (float *)bytes_of(c, v[6], &l); if (d && s && p) paint_shape(d, NUM(1), NUM(2), s, h, q, p); return JS_UNDEFINED; }
+// dashes(dst, W, H, k, m, w, h, widths x 4, radii x 4, width, dash, paint): paint.js dashes(), the same steps in C (a dashed
+// circle's arcs went half a pixel at a time in script: most of the main menu's first frame on the Switch). ?jsdash: in script
+typedef struct { double len; int arc; double x0, y0, x1, y1, R, a; } DashPart;
+static JSValue js_dashes(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
+    size_t l, pl; uint8_t *d = bytes_of(c, v[0], &l); float *cp = (float *)bytes_of(c, v[17], &pl); int W = NUM(1), H = NUM(2); if (!d || !cp || pl < 12 * sizeof(float) || l < (size_t)W * H * 4) return JS_UNDEFINED;
+    double k = NUM(3), m = NUM(4), w = NUM(5), h = NUM(6), bw[4] = {NUM(7), NUM(8), NUM(9), NUM(10)}, r[4] = {NUM(11), NUM(12), NUM(13), NUM(14)}, b = NUM(15); int dash = NUM(16);
+    DashPart pt[8]; int np = 0; double i = b / 2, all = 0;
+    #define DLINE(X0, Y0, X1, Y1) (pt[np++] = (DashPart){hypot((X1) - (X0), (Y1) - (Y0)), 0, X0, Y0, X1, Y1, 0, 0})
+    #define DARC(CX, CY, RR, A) do { if ((RR) > i) pt[np++] = (DashPart){((RR) - i) * M_PI / 2, 1, CX, CY, 0, 0, RR, A}; } while (0)
+    if (bw[0]) DLINE(r[0], i, w - r[1], i); if (bw[0] && bw[1]) DARC(w - r[1], r[1], r[1], -M_PI / 2); if (bw[1]) DLINE(w - i, r[1], w - i, h - r[2]); if (bw[1] && bw[2]) DARC(w - r[2], h - r[2], r[2], 0);
+    if (bw[2]) DLINE(w - r[2], h - i, r[3], h - i); if (bw[2] && bw[3]) DARC(r[3], h - r[3], r[3], M_PI / 2); if (bw[3]) DLINE(i, h - r[3], i, r[0]); if (bw[3] && bw[0]) DARC(r[0], r[0], r[0], M_PI);
+    #undef DLINE
+    #undef DARC
+    if (!np) return JS_UNDEFINED; for (int j = 0; j < np; j++) all += pt[j].len; double on = b * dash, cnt = floor(all / (on * (dash == 2 ? 1.5 : 2)) + .5); int N = cnt > 1 ? (int)cnt : 1; double step = all / N, al = cp[11] * 255.0;
+    uint8_t cr = (uint8_t)(cp[8] * (double)cp[11]), cg = (uint8_t)(cp[9] * (double)cp[11]), cb = (uint8_t)(cp[10] * (double)cp[11]), ca = (uint8_t)al;
+    for (int q = 0; q < N; q++) { double s0 = q * step; for (double u = 0; u < on; u += .5 / k) { double vv = s0 + u; if (vv > all) break; double acc = 0; int j = 0; while (j < np - 1 && acc + pt[j].len < vv) acc += pt[j++].len;
+            const DashPart *P = &pt[j]; double tt = (vv - acc) / (P->len ? P->len : 1); if (tt > 1) tt = 1; double x, y, a;
+            if (P->arc) { double qq = P->a + tt * M_PI / 2; x = P->x0 + (P->R - i) * cos(qq); y = P->y0 + (P->R - i) * sin(qq); a = qq + M_PI / 2; } else { x = P->x0 + (P->x1 - P->x0) * tt; y = P->y0 + (P->y1 - P->y0) * tt; a = atan2(P->y1 - P->y0, P->x1 - P->x0); }
+            double z = b * k, ca_ = cos(a), sa = sin(a); bool fx = fabs(ca_) > .7;
+            if (u == 0 && fabs(sin(2 * a)) < .02) { Shape S = fx ? (Shape){(float)((x + m) * k - (ca_ < 0 ? fmin(on, all) * k : 0)), (float)((y + m) * k - z / 2), (float)(on * k), (float)z, {0, 0, 0, 0}, 0} : (Shape){(float)((x + m) * k - z / 2), (float)((y + m) * k - (sa < 0 ? on * k : 0)), (float)z, (float)(on * k), {0, 0, 0, 0}, 0}; paint_shape(d, W, H, &S, NULL, NULL, cp); break; }
+            double px_ = (x + m) * k, py = (y + m) * k; for (double e = -z / 2; e <= z / 2; e += .5) { double fX = floor(px_ - sa * e), fY = floor(py + ca_ * e); if (fX < 0 || fY < 0 || fX >= W || fY >= H) continue; size_t o = ((size_t)fY * W + (size_t)fX) * 4; if (d[o + 3] < al) { d[o] = cr; d[o + 1] = cg; d[o + 2] = cb; d[o + 3] = ca; } } } }
+    return JS_UNDEFINED; }
 static JSValue js_side(JSContext *c, JSValueConst t, int n, JSValueConst *v) { size_t l; uint8_t *d = bytes_of(c, v[0], &l); Shape a, b; float *p = (float *)bytes_of(c, v[5], &l), *q = (float *)bytes_of(c, v[7], &l); if (d && p && q && shape_of(c, v[3], &a) && shape_of(c, v[4], &b)) paint_side(d, NUM(1), NUM(2), &a, &b, p, NUM(6), q); return JS_UNDEFINED; }   // side(dst, w, h, outside, inside, rgba, which, widths)
 static JSValue js_polygon(JSContext *c, JSValueConst t, int n, JSValueConst *v) { size_t l; uint8_t *d = bytes_of(c, v[0], &l); float *p = (float *)bytes_of(c, v[3], &l); if (d && p) paint_polygon(d, NUM(1), NUM(2), p, l / 8); return JS_UNDEFINED; }   // polygon(dst, w, h, points)
 static const uint8_t *source(JSContext *c, JSValueConst o, int *w, int *h); static bool unpack_premul;
+// js_picture's smooth samples (nx x ny bilinear ones a pixel), worked out in two passes: each source row needed filtered
+// across once, into a few rows kept by row number (the columns' taps and weights reckoned once), then the rows mixed down.
+// The same sum as sample by sample, in another order (a float's last bits apart); 1915 x 544 to 535 x 154 (the main
+// menu's logo) took 113 ms on the Switch sample by sample
+static void picture_smooth(uint8_t *d, int W, int H, const uint8_t *s, int sw, int sh, double X, double Y, double w, double h, int nx, int ny, const Shape *q) {
+    double ux = sw / w, uy = sh / h; int xa = -1, xb = -1; for (int x = 0; x < W; x++) { double px = x + .5 - X; if (px >= 0 && px < w) { if (xa < 0) xa = x; xb = x; } } if (xa < 0) return;
+    int n = xb - xa + 1, T = 2 * nx, R = 2 * ny + 2; int32_t *ti = malloc((size_t)n * T * sizeof *ti), *tag = malloc(R * sizeof *tag); float *tw = malloc((size_t)n * T * sizeof *tw), *rows = malloc((size_t)R * n * 4 * sizeof *rows), *acc = malloc((size_t)n * 4 * sizeof *acc);
+    if (!ti || !tag || !tw || !rows || !acc) goto out; for (int i = 0; i < R; i++) tag[i] = -1;
+    for (int t = 0; t < n; t++) { double px = xa + t + .5 - X; for (int i = 0; i < nx; i++) { double fx = (px + (i + .5) / nx - .5) * ux - .5; int a = floor(fx); float gx = fx - a; int A0 = a < 0 ? 0 : a >= sw ? sw - 1 : a, A1 = a + 1 < 0 ? 0 : a + 1 >= sw ? sw - 1 : a + 1;
+        ti[t * T + 2 * i] = A0 * 4; tw[t * T + 2 * i] = 1 - gx; ti[t * T + 2 * i + 1] = A1 * 4; tw[t * T + 2 * i + 1] = gx; } }
+    for (int y = 0; y < H; y++) { double py = y + .5 - Y; if (py < 0 || py >= h) continue; memset(acc, 0, (size_t)n * 4 * sizeof *acc);
+        for (int j = 0; j < ny; j++) { double fy = (py + (j + .5) / ny - .5) * uy - .5; int b = floor(fy); float gy = fy - b; for (int e = 0; e < 2; e++) { float wy = e ? gy : 1 - gy; if (wy == 0) continue; int B = b + e; B = B < 0 ? 0 : B >= sh ? sh - 1 : B; int slot = B % R; float *r = rows + (size_t)slot * n * 4;
+            if (tag[slot] != B) { tag[slot] = B; const uint8_t *src = s + (size_t)B * sw * 4; for (int t = 0; t < n; t++) { const int32_t *I = ti + t * T; const float *Z = tw + t * T; float o0 = 0, o1 = 0, o2 = 0, o3 = 0; for (int k = 0; k < T; k++) { const uint8_t *p = src + I[k]; float z = Z[k]; o0 += z * p[0]; o1 += z * p[1]; o2 += z * p[2]; o3 += z * p[3]; } r[t * 4] = o0; r[t * 4 + 1] = o1; r[t * 4 + 2] = o2; r[t * 4 + 3] = o3; } }
+            for (int t = 0; t < n * 4; t++) acc[t] += wy * r[t]; } }
+        uint8_t *e = d + ((size_t)y * W + xa) * 4; for (int t = 0; t < n; t++, e += 4) { float cv = q ? cover(q, xa + t + .5f, y + .5f) : 1; if (cv <= 0) continue; const float *o = acc + t * 4; float g = cv / (nx * ny), i = 1 - o[3] * g / 255; for (int m = 0; m < 4; m++) { float z = o[m] * g + e[m] * i + .5f; e[m] = z > 255 ? 255 : z; } } }
+out: free(ti); free(tag); free(tw); free(rows); free(acc); }
 static JSValue js_picture(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // picture(dst, w, h, source, x, y, width, height, repeat x, repeat y, keep shape | null, smooth)
     size_t l; uint8_t *d = bytes_of(c, v[0], &l); int W = NUM(1), H = NUM(2), sw, sh; bool was = unpack_premul; unpack_premul = true; const uint8_t *s = source(c, v[3], &sw, &sh); unpack_premul = was; double X = NUM(4), Y = NUM(5), w = NUM(6), h = NUM(7); bool rx = JS_ToBool(c, v[8]), ry = JS_ToBool(c, v[9]), smooth = JS_ToBool(c, v[11]); Shape k; const Shape *q = shape_of(c, v[10], &k); if (!d || !s || w <= 0 || h <= 0) return JS_UNDEFINED;
     if (!smooth && w == sw && h == sh && X == floor(X) && Y == floor(Y)) {   // a tile as it is: patterns over large boxes, mostly empty
         for (int y = 0; y < H; y++) { int py = y - (int)Y; if (ry) { py %= sh; if (py < 0) py += sh; } else if (py < 0 || py >= sh) continue; const uint8_t *row = s + (size_t)py * sw * 4; bool any = false; for (int i = 0; i < sw && !any; i++) any = row[i * 4 + 3]; if (!any) continue; int px = -(int)X; if (rx) { px %= sw; if (px < 0) px += sw; }
             uint8_t *e = d + (size_t)y * W * 4; for (int x = 0; x < W; x++, px++, e += 4) { if (px >= sw) { if (!rx) break; px = 0; } if (px < 0) continue; const uint8_t *p = row + px * 4; if (!p[3]) continue; float cv = q ? cover(q, x + .5f, y + .5f) : 1; if (cv <= 0) continue; float i = 1 - p[3] * cv / 255; for (int j = 0; j < 4; j++) { float z = p[j] * cv + e[j] * i + .5f; e[j] = z > 255 ? 255 : z; } } } return JS_UNDEFINED; }
     double ux = sw / w, uy = sh / h; int nx = smooth && ux > 1 ? (int)ceil(ux) : 1, ny = smooth && uy > 1 ? (int)ceil(uy) : 1; if (nx > 8) nx = 8; if (ny > 8) ny = 8;
+    if (smooth && !rx && !ry) { picture_smooth(d, W, H, s, sw, sh, X, Y, w, h, nx, ny, q); return JS_UNDEFINED; }
     for (int y = 0; y < H; y++) { double py = y + .5 - Y; if (ry) { py = fmod(py, h); if (py < 0) py += h; } else if (py < 0 || py >= h) continue; for (int x = 0; x < W; x++) { double px = x + .5 - X; if (rx) { px = fmod(px, w); if (px < 0) px += w; } else if (px < 0 || px >= w) continue; float cv = q ? cover(q, x + .5f, y + .5f) : 1; if (cv <= 0) continue; float o[4] = {0};
             for (int j = 0; j < ny; j++) for (int i = 0; i < nx; i++) { double fx = (px + (i + .5) / nx - .5) * ux, fy = (py + (j + .5) / ny - .5) * uy; if (!smooth) { int a = fx, b = fy; a = a < 0 ? 0 : a >= sw ? sw - 1 : a; b = b < 0 ? 0 : b >= sh ? sh - 1 : b; for (int m = 0; m < 4; m++) o[m] += s[((size_t)b * sw + a) * 4 + m]; continue; }
                 fx -= .5; fy -= .5; int a = floor(fx), b = floor(fy); float gx = fx - a, gy = fy - b; for (int e = 0; e < 4; e++) { int A = a + (e & 1), B = b + (e >> 1); float z = ((e & 1) ? gx : 1 - gx) * ((e >> 1) ? gy : 1 - gy); A = A < 0 ? 0 : A >= sw ? sw - 1 : A; B = B < 0 ? 0 : B >= sh ? sh - 1 : B; for (int m = 0; m < 4; m++) o[m] += z * s[((size_t)B * sw + A) * 4 + m]; } }
@@ -690,6 +758,9 @@ GLF(js_print) { const char *s = JS_ToCString(c, v[0]); say("%s", s ? s : "?"); J
 GLF(js_quit) { quit = true; return JS_UNDEFINED; }
 GLF(js_bitmaps) { return JS_NewInt64(c, bitmap_bytes); }
 // nx.hash(bytes[, more bytes...]): a 64-bit hash of the bytes (8 at a time; hex text), for caches keyed on large state
+GLF(js_noise) {   // noise(rgba): grey noise, opaque (mainmenu.js's VHS noise textures: 230k script steps on the Switch, ~0.3 s)
+    size_t len; uint8_t *b = bytes_of(c, v[0], &len); if (!b) return JS_ThrowTypeError(c, "noise: not bytes"); static uint64_t x; if (!x) x = (uint64_t)(now_ms() * 1000) | 1;
+    for (size_t i = 0; i + 4 <= len; i += 4) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; uint8_t g = (uint8_t)(x >> 56); b[i] = b[i + 1] = b[i + 2] = g; b[i + 3] = 255; } return JS_UNDEFINED; }
 GLF(js_hash) { uint64_t h = 0x9E3779B97F4A7C15ull; for (int k = 0; k < n; k++) { size_t len; uint8_t *b = bytes_of(c, v[k], &len); if (!b) return JS_ThrowTypeError(c, "hash: not bytes");
         size_t i = 0; for (; i + 8 <= len; i += 8) { uint64_t w; memcpy(&w, b + i, 8); h = (h ^ w) * 0x100000001B3ull; h ^= h >> 29; }
         for (; i < len; i++) h = (h ^ b[i]) * 0x100000001B3ull; h = (h ^ len) * 0xFF51AFD7ED558CCDull; h ^= h >> 32; }
@@ -710,10 +781,10 @@ static void report(JSContext *c, const char *where) { JSValue e = JS_GetExceptio
 // exact source it ran (patches included), so a script compiles once per change and later starts only read it back. One
 // file, records appended ("KIQB" + version, then name hash, source hash, length, magic, bytes); a record cut short by a
 // power-off ends the file there. It starts over when the QuickJS version changes or it passes 256 MB.
-static FILE *qbc_f; static struct QbcRec { uint64_t name, src; long off; uint32_t len; bool used; } *qbc_ix; static int qbc_n, qbc_cap; static long qbc_end, qbc_indexed; static bool qbc_tried;
+static FILE *qbc_f; static struct QbcRec { uint64_t name, src; long off; uint32_t len; bool used; } *qbc_ix; static int qbc_n, qbc_cap; static long qbc_end, qbc_indexed; static bool qbc_tried, *qbc_was;
 static uint64_t fnv64(const void *d, size_t n, uint64_t x) { const uint8_t *q = d; for (size_t i = 0; i < n; i++) x = (x ^ q[i]) * 0x100000001b3ull; return x; }
 static uint32_t qbc_version(void) { const char *v = JS_GetVersion(); return (uint32_t)fnv64(v, strlen(v), 0xcbf29ce484222325ull ^ sizeof(void *) ^ 0x5354525031ull); }   // ^ 'STRP1': bytecode without its source text
-static void qbc_open(void) {
+static void qbc_open_(void) {
     if (qbc_tried) return; qbc_tried = true; if (strstr(query, "noqbc")) return; char p[300]; full(p, sizeof p, "native/qbc.bin");
     uint32_t want[2] = {0x4251494b, qbc_version()}, h[2]; FILE *f = fopen(p, "r+b"); long size = 0;
     if (f) { fseek(f, 0, SEEK_END); size = ftell(f); rewind(f); if (size > (256l << 20) || fread(h, 4, 2, f) != 2 || memcmp(h, want, 8)) { fclose(f); f = NULL; } }
@@ -724,24 +795,64 @@ static void qbc_open(void) {
     FILE *x = fopen(ip, "rb"); if (x) { struct { uint32_t magic, ver; int64_t end; uint32_t n, pad; } ih; struct QbcRec *l = NULL;
         if (fread(&ih, sizeof ih, 1, x) == 1 && ih.magic == 0x5844494b && ih.ver == want[1] && ih.end <= size && ih.n > 0 && ih.n < 1000000 && (l = malloc(ih.n * sizeof *l)) && fread(l, sizeof *l, ih.n, x) == ih.n) {
             const struct QbcRec *e = l + ih.n - 1; fseek(f, e->off - (long)sizeof r, SEEK_SET);
-            if (fread(&r, sizeof r, 1, f) == 1 && r.magic == 0x51425243 && r.name == e->name && r.src == e->src && r.len == e->len && e->off + (long)e->len == ih.end) { qbc_ix = l; l = NULL; qbc_n = qbc_cap = ih.n; for (int i = 0; i < qbc_n; i++) qbc_ix[i].used = false; at = qbc_indexed = ih.end; } }
+            if (fread(&r, sizeof r, 1, f) == 1 && r.magic == 0x51425243 && r.name == e->name && r.src == e->src && r.len == e->len && e->off + (long)e->len == ih.end) { qbc_ix = l; l = NULL; qbc_n = qbc_cap = ih.n; qbc_was = calloc(qbc_n + 1, 1); for (int i = 0; i < qbc_n; i++) { if (qbc_was) qbc_was[i] = qbc_ix[i].used; qbc_ix[i].used = false; } at = qbc_indexed = ih.end; } }
         free(l); fclose(x); }
     while (at + (long)sizeof r <= size) { fseek(f, at, SEEK_SET); if (fread(&r, sizeof r, 1, f) != 1 || r.magic != 0x51425243 || at + (long)sizeof r + (long)r.len > size) break;
         if (qbc_n == qbc_cap) qbc_ix = realloc(qbc_ix, (qbc_cap = qbc_cap ? qbc_cap * 2 : 512) * sizeof *qbc_ix);
         qbc_ix[qbc_n++] = (struct QbcRec){r.name, r.src, at + (long)sizeof r, r.len}; at += sizeof r + r.len; }
     qbc_end = at; qbc_f = f; }
-static uint8_t *qbc_get(uint64_t name, uint64_t src, size_t *len) {
-    for (int i = qbc_n - 1; i >= 0; i--) if (qbc_ix[i].name == name && qbc_ix[i].src == src) { qbc_ix[i].used = true; uint8_t *d = malloc(qbc_ix[i].len); fseek(qbc_f, qbc_ix[i].off, SEEK_SET);
+// Read ahead (?qbclazy: as needed): a thread started with the program opens qbc.bin as qbc_open did and reads all of it
+// (up to 64 MB) in 1 MB pieces, while graphics, sound and the first scripts set up. A start's ~270 records were ~350 ms of
+// separate reads on the Switch's SD card. The file is the thread's alone until it is done (qbc_wait(2)): the script engine
+// takes records from memory as far as read, appends wait; the memory goes with qbc_tidy. Records come after the file's
+// valid end as it was opened, so none of them is in the memory read.
+static double t_main; static uint8_t *qpre_mem; static long qpre_len, qpre_have, qpre_bytes; static int qpre_state; static bool qpre_on, *qpre_in; static double qpre_ms;   // state: 1 opened, 2 done with the file
+static void qpre_sleep(void) {
+#ifdef __SWITCH__
+    svcSleepThread(100000);
+#else
+    usleep(100);
+#endif
+}
+static void qbc_wait(int st) { if (qpre_on) while (__atomic_load_n(&qpre_state, __ATOMIC_ACQUIRE) < st) qpre_sleep(); }
+// Only the records the last start used (qbc.idx keeps whose they were, as of qbc_tidy) and those added since are read, in
+// file order, gaps under 64 KB read through: the rest (about half the file) is read as needed, as before
+static void qpre_body(void) {
+    qbc_open_(); long n = qbc_end; uint8_t *m = qbc_f && n > 8 && n <= (64l << 20) ? malloc(n) : NULL; bool *in = m ? calloc(qbc_n + 1, 1) : NULL; if (!in) { free(m); m = NULL; }
+    if (m) for (int i = 0; i < qbc_n; i++) in[i] = !qbc_was || qbc_ix[i].off >= qbc_indexed || qbc_was[i];
+    qpre_mem = m; qpre_in = in; qpre_len = m ? n : 0; __atomic_store_n(&qpre_state, 1, __ATOMIC_RELEASE);
+    for (int i = 0; m && i < qbc_n;) { if (!in[i]) { i++; continue; } long a = qbc_ix[i].off - 24, b = qbc_ix[i].off + (long)qbc_ix[i].len; int j = i + 1;
+        for (; j < qbc_n; j++) { if (!in[j]) continue; if (qbc_ix[j].off - 24 - b > (64l << 10)) break; b = qbc_ix[j].off + (long)qbc_ix[j].len; }
+        if (a < 0) a = 0; bool ok = !fseek(qbc_f, a, SEEK_SET); for (long at = a; ok && at < b;) { long k = b - at < (1l << 20) ? b - at : (1l << 20); ok = fread(m + at, 1, k, qbc_f) == (size_t)k; at += k; }
+        if (!ok) break; qpre_bytes += b - a; __atomic_store_n(&qpre_have, b, __ATOMIC_RELEASE); i = j; }
+    qpre_ms = now_ms() - t_main; __atomic_store_n(&qpre_state, 2, __ATOMIC_RELEASE); }
+#ifdef __SWITCH__
+static Thread qpre_th; static void qpre_thread(void *a) { qpre_body(); }
+static void qpre_start(void) { if (strstr(query, "noqbc") || strstr(query, "qbclazy")) return; if (R_FAILED(threadCreate(&qpre_th, qpre_thread, NULL, NULL, 0x10000, 0x2C, 1))) return; qpre_on = true; if (R_FAILED(threadStart(&qpre_th))) { threadClose(&qpre_th); qpre_on = false; } }
+#else
+static void *qpre_thread(void *a) { qpre_body(); return NULL; }
+static void qpre_start(void) { if (strstr(query, "noqbc") || strstr(query, "qbclazy")) return; pthread_t t; qpre_on = true; if (pthread_create(&t, NULL, qpre_thread, NULL)) qpre_on = false; else pthread_detach(t); }
+#endif
+static void qbc_open(void) { if (qpre_on) qbc_wait(1); else qbc_open_(); }
+static uint8_t *qbc_get(uint64_t name, uint64_t src, size_t *len, bool *own) {
+    for (int i = qbc_n - 1; i >= 0; i--) if (qbc_ix[i].name == name && qbc_ix[i].src == src) { qbc_ix[i].used = true; long end = qbc_ix[i].off + (long)qbc_ix[i].len; *own = true;
+        if (qpre_mem && qpre_in[i] && end <= qpre_len) { while (__atomic_load_n(&qpre_have, __ATOMIC_ACQUIRE) < end && __atomic_load_n(&qpre_state, __ATOMIC_ACQUIRE) < 2) qpre_sleep();
+            if (__atomic_load_n(&qpre_have, __ATOMIC_ACQUIRE) >= end) { *len = qbc_ix[i].len; *own = false; return qpre_mem + qbc_ix[i].off; } }
+        qbc_wait(2); if (!qbc_f) return NULL; uint8_t *d = malloc(qbc_ix[i].len); fseek(qbc_f, qbc_ix[i].off, SEEK_SET);
         if (fread(d, 1, qbc_ix[i].len, qbc_f) != qbc_ix[i].len) { free(d); return NULL; } *len = qbc_ix[i].len; return d; }
     return NULL; }
 static void qbc_put(uint64_t name, uint64_t src, const uint8_t *d, size_t len) {
-    struct { uint64_t name, src; uint32_t len, magic; } r = {name, src, (uint32_t)len, 0x51425243}; fseek(qbc_f, qbc_end, SEEK_SET);
+    qbc_wait(2); if (!qbc_f) return; struct { uint64_t name, src; uint32_t len, magic; } r = {name, src, (uint32_t)len, 0x51425243}; fseek(qbc_f, qbc_end, SEEK_SET);
     if (fwrite(&r, sizeof r, 1, qbc_f) != 1 || fwrite(d, 1, len, qbc_f) != len) { fclose(qbc_f); qbc_f = NULL; return; } fflush(qbc_f);
     if (qbc_n == qbc_cap) qbc_ix = realloc(qbc_ix, (qbc_cap = qbc_cap ? qbc_cap * 2 : 512) * sizeof *qbc_ix);
     qbc_ix[qbc_n++] = (struct QbcRec){name, src, qbc_end + (long)sizeof r, (uint32_t)len, true}; qbc_end += sizeof r + len; }
 // after start-up: records nobody used this run that a newer record of the same script replaces are dropped (the file is
 // copied without them) once they are over a quarter of it; then qbc.idx is written for the next start
 static void qbc_tidy(void) {
+    qbc_wait(2); free(qpre_mem); qpre_mem = NULL; qpre_len = 0; free(qpre_in); qpre_in = NULL;
+#ifdef __SWITCH__
+    if (qpre_on) { threadWaitForExit(&qpre_th); threadClose(&qpre_th); qpre_on = false; }
+#endif
     if (!qbc_f) return; char p[300], np[300], ip[300]; full(p, sizeof p, "native/qbc.bin"); full(np, sizeof np, "native/qbc.new"); full(ip, sizeof ip, "native/qbc.idx");
     long stale = 0; bool *drop = calloc(qbc_n + 1, 1); for (int i = 0; i < qbc_n; i++) if (!qbc_ix[i].used) for (int j = i + 1; j < qbc_n; j++) if (qbc_ix[j].name == qbc_ix[i].name) { drop[i] = true; stale += qbc_ix[i].len + 24; break; }
     double t = now_ms(); bool copied = false;
@@ -753,23 +864,34 @@ static void qbc_tidy(void) {
         else remove(np);   // the old file and its index stay as they were
         free(nl); if (!qbc_f) { free(drop); return; } }
     free(drop);
-    if (qbc_end != qbc_indexed && qbc_n) { FILE *x = fopen(ip, "wb"); struct { uint32_t magic, ver; int64_t end; uint32_t n, pad; } ih = {0x5844494b, qbc_version(), qbc_end, (uint32_t)qbc_n, 0};
+    bool moved = false; for (int i = 0; qbc_was && i < qbc_n && !moved; i++) moved = qbc_ix[i].off < qbc_indexed && qbc_ix[i].used != qbc_was[i];   // which a start uses: kept for the read-ahead
+    if ((qbc_end != qbc_indexed || moved) && qbc_n) { FILE *x = fopen(ip, "wb"); struct { uint32_t magic, ver; int64_t end; uint32_t n, pad; } ih = {0x5844494b, qbc_version(), qbc_end, (uint32_t)qbc_n, 0};
         if (x) { bool ok = fwrite(&ih, sizeof ih, 1, x) == 1 && fwrite(qbc_ix, sizeof *qbc_ix, qbc_n, x) == (size_t)qbc_n; fclose(x); if (!ok) remove(ip); else qbc_indexed = qbc_end; } }
     say("qbc: %d records, %.1f MB%s, %.0f ms", qbc_n, qbc_end / 1e6, copied ? " (stale ones dropped)" : "", now_ms() - t); }
 // key: what the source is (0: its hash; a pack file: the pack and where in it, so a start need not read it). src NULL:
 // only the cache is looked at, and JS_UNINITIALIZED comes back when the source is needed
+static double st_io, st_de, st_hash, st_comp; static int st_n; static size_t st_bytes;   // ?startlog: where the scripts' start goes
+static struct { uint64_t name, src; } srcs_[128]; static int srcs_n;   // the source hash of each script run from its text (nx.sourceHash)
 static JSValue compile(JSContext *c, const char *src, size_t len, const char *name, uint64_t key, bool *hit) {
     qbc_open(); *hit = false; if (!qbc_f) return src ? JS_Eval(c, src, len, name, JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY) : JS_UNINITIALIZED;
-    uint64_t nh = fnv64(name, strlen(name), 0xcbf29ce484222325ull), sh = key ? key : fnv64(src, len, 0xcbf29ce484222325ull ^ len); size_t bl; uint8_t *bc = qbc_get(nh, sh, &bl);
-    if (bc) { JSValue fn = JS_ReadObject(c, bc, bl, JS_READ_OBJ_BYTECODE); free(bc); if (!JS_IsException(fn)) { *hit = true; return fn; } JS_FreeValue(c, JS_GetException(c)); }
+    double q0 = now_ms(); uint64_t nh = fnv64(name, strlen(name), 0xcbf29ce484222325ull), sh = key ? key : fnv64(src, len, 0xcbf29ce484222325ull ^ len); double q1 = now_ms(); if (!key && src && srcs_n < 128) { srcs_[srcs_n].name = nh; srcs_[srcs_n++].src = sh; } size_t bl; bool own; uint8_t *bc = qbc_get(nh, sh, &bl, &own); double q2 = now_ms(); st_hash += q1 - q0; st_io += q2 - q1;
+    if (bc) { JSValue fn = JS_ReadObject(c, bc, bl, JS_READ_OBJ_BYTECODE); st_de += now_ms() - q2; st_n++; st_bytes += bl; if (own) free(bc); if (!JS_IsException(fn)) { *hit = true; return fn; } JS_FreeValue(c, JS_GetException(c)); }
     if (!src) return JS_UNINITIALIZED;
     JSValue fn = JS_Eval(c, src, len, name, JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY); if (JS_IsException(fn)) return fn;
     size_t sz; uint8_t *out = JS_WriteObject(c, &sz, fn, JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_STRIP_SOURCE); if (out) { qbc_put(nh, sh, out, sz); js_free(c, out); } else JS_FreeValue(c, JS_GetException(c));   // no source text: every function's (nested ones over and over) was most of the file
     return fn; }
-GLF(js_run) {   // run(name): a script of the game, in the global scope
+// run(name): a script of the game, in the global scope. run(name, source): a patched copy. run(name, source | null, patches):
+// a patched copy of a pack's file kept in qbc.bin by the file and its patches (a text naming them), so a start need not read
+// and patch it: with null, false comes back when it is not kept (then the source is wanted)
+GLF(js_run) {
     double tr = now_ms(); char p[768]; const char *s = JS_ToCString(c, v[0]); size_t len = 0; char *b = NULL; int pak; PakFile *pk = pak_find(s, &pak); full(p, sizeof p, s);
     bool patched = n > 1 && JS_IsString(v[1]); uint64_t key = 0; JSValue fn = JS_UNINITIALIZED; bool hit = false; double ta = now_ms(), tc = 0;
-    if (patched) { const char *q = JS_ToCStringLen(c, &len, v[1]); b = malloc(len + 1); memcpy(b, q, len + 1); JS_FreeCString(c, q); }   // run(name, source): a patched copy
+    if (n > 2 && !patched && (!pk || !JS_IsString(v[2]))) { JS_FreeCString(c, s); return JS_FALSE; }   // not a pack's: the source is wanted
+    if (n > 2 && JS_IsString(v[2]) && pk) { size_t kl; const char *ks = JS_ToCStringLen(c, &kl, v[2]); struct { uint64_t id, off; uint64_t size; } k = {paks[pak].id, pk->off, pk->size};
+        key = (fnv64(&k, sizeof k, 0x6b69706b71626331ull) ^ fnv64(ks, kl, 0x7061746368657321ull)) | 1; JS_FreeCString(c, ks);
+        if (!patched) { double q = now_ms(); fn = compile(c, NULL, 0, s, key, &hit); tc = now_ms() - q; if (!hit) { JS_FreeCString(c, s); return JS_FALSE; } } }
+    if (patched) { const char *q = JS_ToCStringLen(c, &len, v[1]); b = malloc(len + 1); memcpy(b, q, len + 1); JS_FreeCString(c, q); }
+    else if (hit) {}
     else if (pk) { struct { uint64_t id, off; uint64_t size; } k = {paks[pak].id, pk->off, pk->size}; key = fnv64(&k, sizeof k, 0x6b69706b71626331ull) | 1; double q = now_ms(); fn = compile(c, NULL, 0, s, key, &hit); tc = now_ms() - q;
         if (!hit) { len = pk->size; b = malloc(len + 1); pak_read(pak, pk->off, (uint8_t *)b, len); b[len] = 0; } }
     else { FILE *f = fopen(p, "rb"); if (!f) { JS_FreeCString(c, s); return JS_NewBool(c, false); } fseek(f, 0, SEEK_END); len = ftell(f); rewind(f); b = malloc(len + 1); len = fread(b, 1, len, f); b[len] = 0; fclose(f); }
@@ -778,6 +900,9 @@ GLF(js_run) {   // run(name): a script of the game, in the global scope
     if (rt && t2 - tr >= (rt[8] == '=' ? atof(rt + 9) : 0)) say("RUNT %s %zu file %.1f %s %.1f run %.1f (all: %d of %d from qbc.bin, %.0f ms compiling)", s, len, t0 - tr, hit ? "read" : "compile", t1 - t0, t2 - t1, hits, runs, compiling);
     free(b); if (JS_IsException(r)) report(c, s); JS_FreeCString(c, s); JS_FreeValue(c, r); return JS_NewBool(c, true); }
 GLF(js_qbc_tidy) { qbc_tidy(); return JS_UNDEFINED; }
+GLF(js_source_hash) {   // sourceHash(name): the hash of the text a script ran from (its latest run), or null
+    const char *s = JS_ToCString(c, v[0]); if (!s) return JS_EXCEPTION; uint64_t nh = fnv64(s, strlen(s), 0xcbf29ce484222325ull); JS_FreeCString(c, s);
+    for (int i = srcs_n - 1; i >= 0; i--) if (srcs_[i].name == nh) { char hx[20]; snprintf(hx, sizeof hx, "%016llx", (unsigned long long)srcs_[i].src); return JS_NewString(c, hx); } return JS_NULL; }
 static void rejected(JSContext *c, JSValueConst p, JSValueConst reason, bool handled, void *o) {
     if (handled) return; JSValue g = JS_GetGlobalObject(c), f = JS_GetPropertyStr(c, g, "onRejection_"); JSValueConst a[2] = {p, reason}; JS_FreeValue(c, JS_Call(c, f, g, 2, a)); JS_FreeValue(c, f); JS_FreeValue(c, g); }
 #ifdef __SWITCH__
@@ -812,7 +937,7 @@ static void game(void *arg) {
     JS_SetPropertyStr(c, bp, "close", JS_NewCFunction(c, js_bitmap_close, "close", 0)); JS_SetPropertyStr(c, bp, "pixels", JS_NewCFunction(c, js_bitmap_pixels, "pixels", 0)); JS_SetClassProto(c, bitmap_id, bp);
     JS_SetPropertyFunctionList(c, gl, gl_functions, sizeof gl_functions / sizeof *gl_functions);
     static const JSCFunctionListEntry fns[] = {E("read", js_read, 1), E("size", js_size, 1), E("write", js_write, 2), E("text", js_text, 1), E("bytes", js_bytes, 1), E("gunzip", js_gunzip, 1), E("inflate", js_inflate, 4), E("bitmap", js_bitmap, 4), E("decode", js_decode, 2),
-        E("decoded", js_decoded, 1), E("artFrame", js_art_frame, 4), E("pad", js_pad, 0), E("now", js_now, 0), E("print", js_print, 1), E("quit", js_quit, 0), E("run", js_run, 2), E("strokePrefix", js_stroke_prefix, 8), E("qbcTidy", js_qbc_tidy, 0), E("stats", js_stats, 0), E("mem", js_mem, 0), E("memParts", js_mem_parts, 0)
+        E("decoded", js_decoded, 1), E("artFrame", js_art_frame, 4), E("pad", js_pad, 0), E("now", js_now, 0), E("print", js_print, 1), E("quit", js_quit, 0), E("run", js_run, 2), E("sourceHash", js_source_hash, 1), E("strokePrefix", js_stroke_prefix, 8), E("qbcTidy", js_qbc_tidy, 0), E("stats", js_stats, 0), E("mem", js_mem, 0), E("memParts", js_mem_parts, 0)
 #ifdef QJS_REFERRERS
         , E("debugPath", js_debug_path, 1), E("debugCounts", js_debug_counts, 0)
 #endif
@@ -820,11 +945,11 @@ static void game(void *arg) {
 #ifdef MEMTRACE
         , E("bigAllocs", js_big_allocs, 0)
 #endif
-        , E("hash", js_hash, 1), E("bitmapBytes", js_bitmaps, 0), E("fill", js_fill, 11), E("blit", js_blit, 15), E("rgb555", js_rgb555, 2), E("alpha555", js_alpha555, 3), E("sprite", js_sprite, 15), E("stage2", js_stage2, 14), E("stage2Run", js_stage2_run, 0), E("skyTiles", js_sky_tiles, 3), E("skyRows", js_sky_rows, 7), E("project1", js_project1, 3), E("stage1", js_stage1, 9), E("stage1Run", js_stage1_run, 0), E("skyLayer", js_sky_layer, 7), E("skyPatch", js_sky_patch, 3), E("tint", js_tint, 2), E("cloud", js_cloud, 10), E("panorama", js_panorama, 5), E("overlay", js_overlay, 4), E("canyon", js_canyon, 5), E("canyonWide", js_canyon_wide, 8), E("springs", js_springs, 5), E("gc", js_gc, 0), E("skyPlan", js_sky_plan, 8), E("planDecode", js_plan_decode, 4), E("beamRow", js_beam_row, 5), E("box", js_box, 1), E("boxPixels", js_box_pixels, 6), E("used", js_used, 1), E("quadVerts", js_quad_verts, 14), E("quadRun", js_quad_run, 8), E("motion", js_motion, 3), E("shares", js_shares, 5), E("soundDecode", js_sound_decode, 2), E("soundPitch", js_sound_pitch, 3), E("soundPeek", js_sound_peek, 3), E("play", js_play, 9), E("gain", js_gain, 3), E("stop", js_stop, 1), E("ended", js_ended, 0), E("atime", js_atime, 0), E("voices", js_voices, 0), E("font", js_font, 1), E("glyphs", js_text_shape, 6), E("ink", js_ink, 10), E("unmultiply", js_unmultiply, 2), E("mips", js_mips, 9), E("arc", js_arc, 6), E("arcBlocks", js_arc_blocks, 1), E("differ", js_differ, 2), E("shape", js_shape, 7), E("polygon", js_polygon, 4), E("side", js_side, 8), E("picture", js_picture, 12), E("stain", js_stain, 13), E("alpha", js_alpha, 1), E("feather", js_feather, 5), E("rle3", js_rle3, 3), E("weather2", js_weather2, 10), E("readAsync", js_read_async, 4), E("gunzipAsync", js_gunzip_async, 2), E("saveGz", js_save_gz, 3), E("ki1Rows", js_ki1_rows, 5), E("ki2Draw", js_ki2_draw, 5), E("workStats", js_work_stats, 0), E("cloudShift", js_cloud_shift, 4), E("tone", js_tone, 2), E("texture", js_texture, 4), E("quad", js_quad, 13), E("quads", js_quads, 6), E("path", js_path, 9), E("pour", js_pour, 13), E("clip", js_clip, 8), E("layer", js_layer, 6), E("cut", js_cut, 6), E("fire", js_fire, 6), E("base64", js_base64, 1), E("sky", js_sky, 11), E("blur", js_blur, 4), E("warp", js_warp, 13)};
+        , E("hash", js_hash, 1), E("noise", js_noise, 1), E("bitmapBytes", js_bitmaps, 0), E("fill", js_fill, 11), E("blit", js_blit, 15), E("rgb555", js_rgb555, 2), E("alpha555", js_alpha555, 3), E("sprite", js_sprite, 15), E("stage2", js_stage2, 14), E("stage2Run", js_stage2_run, 0), E("skyTiles", js_sky_tiles, 3), E("skyRows", js_sky_rows, 7), E("project1", js_project1, 3), E("stage1", js_stage1, 9), E("stage1Run", js_stage1_run, 0), E("skyLayer", js_sky_layer, 7), E("skyPatch", js_sky_patch, 3), E("tint", js_tint, 2), E("cloud", js_cloud, 10), E("panorama", js_panorama, 5), E("overlay", js_overlay, 4), E("canyon", js_canyon, 5), E("canyonWide", js_canyon_wide, 8), E("springs", js_springs, 5), E("gc", js_gc, 0), E("skyPlan", js_sky_plan, 8), E("planDecode", js_plan_decode, 4), E("beamRow", js_beam_row, 5), E("box", js_box, 1), E("boxPixels", js_box_pixels, 6), E("used", js_used, 1), E("quadVerts", js_quad_verts, 14), E("quadRun", js_quad_run, 8), E("motion", js_motion, 3), E("shares", js_shares, 5), E("soundDecode", js_sound_decode, 2), E("soundPitch", js_sound_pitch, 3), E("soundPeek", js_sound_peek, 3), E("play", js_play, 9), E("gain", js_gain, 3), E("stop", js_stop, 1), E("ended", js_ended, 0), E("atime", js_atime, 0), E("voices", js_voices, 0), E("font", js_font, 1), E("glyphs", js_text_shape, 6), E("ink", js_ink, 10), E("unmultiply", js_unmultiply, 2), E("mips", js_mips, 9), E("arc", js_arc, 6), E("arcBlocks", js_arc_blocks, 1), E("differ", js_differ, 2), E("shape", js_shape, 7), E("dashes", js_dashes, 18), E("polygon", js_polygon, 4), E("side", js_side, 8), E("picture", js_picture, 12), E("stain", js_stain, 13), E("alpha", js_alpha, 1), E("feather", js_feather, 5), E("rle3", js_rle3, 3), E("weather2", js_weather2, 10), E("readAsync", js_read_async, 4), E("gunzipAsync", js_gunzip_async, 2), E("saveGz", js_save_gz, 3), E("ki1Rows", js_ki1_rows, 5), E("ki2Draw", js_ki2_draw, 5), E("workStats", js_work_stats, 0), E("cloudShift", js_cloud_shift, 4), E("tone", js_tone, 2), E("texture", js_texture, 4), E("quad", js_quad, 13), E("quads", js_quads, 6), E("path", js_path, 9), E("pour", js_pour, 13), E("clip", js_clip, 8), E("layer", js_layer, 6), E("cut", js_cut, 6), E("fire", js_fire, 6), E("base64", js_base64, 1), E("sky", js_sky, 11), E("blur", js_blur, 4), E("warp", js_warp, 13)};
     JS_SetPropertyFunctionList(c, x, fns, sizeof fns / sizeof *fns);
     JS_SetPropertyStr(c, x, "gl", gl); JS_SetPropertyStr(c, x, "query", JS_NewString(c, query)); JS_SetPropertyStr(c, x, "width", JS_NewInt32(c, W)); JS_SetPropertyStr(c, x, "height", JS_NewInt32(c, H));
     JS_SetPropertyStr(c, x, "maxFrames", JS_NewInt32(c, max_frames)); JS_SetPropertyStr(c, g, "nx", x);
-    say("start: script engine %.0f ms", now_ms() - t_main); JSValueConst a = JS_NewString(c, "native/env.js"); JS_FreeValue(c, js_run(c, JS_UNDEFINED, 1, &a)); a = JS_NewString(c, "native/boot.js"); JS_FreeValue(c, js_run(c, JS_UNDEFINED, 1, &a)); jobs(rt); say("start: game scripts done %.0f ms", now_ms() - t_main);
+    say("start: script engine %.0f ms", now_ms() - t_main); JSValueConst a = JS_NewString(c, "native/env.js"); JS_FreeValue(c, js_run(c, JS_UNDEFINED, 1, &a)); a = JS_NewString(c, "native/boot.js"); JS_FreeValue(c, js_run(c, JS_UNDEFINED, 1, &a)); double tj = now_ms(); jobs(rt); if (strstr(query, "startlog")) say("start: waiting jobs %.0f ms", now_ms() - tj); say("start: game scripts done %.0f ms", now_ms() - t_main); if (strstr(query, "startlog")) say("start: %d scripts from qbc.bin (%.1f of %.1f MB, %d records): reading %.0f ms (%.1f MB read ahead by %.0f ms), making them %.0f ms, source hashes %.0f ms", st_n, st_bytes / 1048576.0, qbc_end / 1048576.0, qbc_n, st_io, qpre_bytes / 1048576.0, qpre_ms, st_de, st_hash);
     JSValue frame = JS_GetPropertyStr(c, g, "frame_"); JSValue pump = JS_GetPropertyStr(c, g, "pump_"), timers = JS_GetPropertyStr(c, g, "timers_"); double t0 = now_ms(), slow = 0, busy = 0; int count = 0, late = 0, over = 0; double shown = now_ms(); extern double gfx_waited;
 #ifdef __SWITCH__
     PadState pad; padConfigureInput(2, HidNpadStyleSet_NpadStandard); padInitializeDefault(&pad);
@@ -861,7 +986,7 @@ static void game(void *arg) {
 #endif
             lw_sleep += now_ms() - w0;
         } if (d > slow) slow = d;
-        gfx_present(); count++; prof_frame++; if (count == 1 && t_main > 0) { say("start: first picture %.0f ms", now_ms() - t_main); t_main = -1; } { static int frames_shown; if (++frames_shown == 240) qbc_tidy(); } { double q = now_ms(); if (q - shown > 25) late++; shown = q; }   // qbc_tidy: once, 4 s in
+        gfx_present(); count++; prof_frame++; if (count == 1 && t_main > 0) { say("start: first picture %.0f ms", now_ms() - t_main); t_main = -1; pak1_start(); } { static int frames_shown; if (++frames_shown == 240) qbc_tidy(); } { double q = now_ms(); if (q - shown > 25) late++; shown = q; }   // qbc_tidy: once, 4 s in
         static double every; if (!every) { const char *q = strstr(query, "&statms="); every = q ? atof(q + 8) : 5000; if (every < 100) every = 5000; }   // the stats line: every 5 s, or &statms=N
         if (now_ms() - t0 >= every) { char b[300]; gfx_stats(b, sizeof b); JSMemoryUsage m = {0}; static int lines; if (lines++ % 12 == 0) JS_ComputeMemoryUsage(rt, &m);   // walks every object: now and then
             say("[%6.1f] %.1f fps, script %.2f ms (max %.1f, %d over 16.6), %d late, js %.0f MB, bitmaps %.0f MB, %s", now_ms() / 1000, count * 1000 / (now_ms() - t0), busy / count, slow, over, late, m.memory_used_size / 1048576., bitmap_bytes / 1048576., b);
@@ -889,7 +1014,8 @@ int main(int argc, char **argv) {
 #else
     if (argc > 1) snprintf(root, sizeof root, "%s", argv[1]); if (argc > 2) snprintf(query, sizeof query, "%s", argv[2]); if (argc > 3) max_frames = atoi(argv[3]);
 #endif
-    char p[300]; full(p, sizeof p, "native/log.txt"); logf_ = fopen(p, "w"); gfx_init(W, H); say("start: graphics %.0f ms", now_ms() - t_main); audio_init(); pak_open(); say("start: sound and packs %.0f ms", now_ms() - t_main);
+    bool early = strstr(query, "bgearly"); if (early) qpre_start();   // the read-aheads: else once the shaders are read (the SD card serves one reader at a time)
+    char p[300]; full(p, sizeof p, "native/log.txt"); logf_ = fopen(p, "w"); gfx_init(W, H); say("start: graphics %.0f ms", now_ms() - t_main); if (!early) qpre_start(); audio_init(); pak_open(); say("start: sound and packs %.0f ms", now_ms() - t_main);
 #ifdef __SWITCH__
     for (int i = 0; i < workers; i++) { threadCreate(&th[i], worker, NULL, NULL, 1 << 20, 0x2D, i % 2 + 1); threadStart(&th[i]); }
     static Thread m; threadCreate(&m, game, NULL, NULL, 8 << 20, 0x2C, 0); threadStart(&m); threadWaitForExit(&m); threadClose(&m);
@@ -899,6 +1025,10 @@ int main(int argc, char **argv) {
     for (int i = 0; i < workers; i++) { Job *j = calloc(1, sizeof *j); j->id = -1; push(j); }
 #ifdef __SWITCH__
     for (int i = 0; i < workers; i++) { threadWaitForExit(&th[i]); threadClose(&th[i]); }
+    // the read-ahead threads too: hbmenu runs the next program in this same process, and a thread left open at exit
+    // (its stack still mapped) gets the software closed with an error
+    if (pak1_async) { threadWaitForExit(&pak1_th); threadClose(&pak1_th); pak1_async = false; }
+    if (qpre_on) { threadWaitForExit(&qpre_th); threadClose(&qpre_th); qpre_on = false; }
 #else
     for (int i = 0; i < workers; i++) pthread_join(th[i], NULL);
 #endif

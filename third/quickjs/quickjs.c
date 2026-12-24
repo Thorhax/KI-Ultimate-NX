@@ -51032,6 +51032,8 @@ static JSValue js_regexp_Symbol_split(JSContext *ctx, JSValueConst this_val,
     uint32_t lim, size, p, q;
     int unicodeMatching;
     int64_t lengthA, e, numberOfCaptures, i;
+    JSRegExp *fre = NULL;   // (KI port) see below
+    uint8_t **fcap = NULL;
 
     if (!JS_IsObject(rx))
         return JS_ThrowTypeErrorNotAnObject(ctx);
@@ -51053,6 +51055,99 @@ static JSValue js_regexp_Symbol_split(JSContext *ctx, JSValueConst this_val,
     strp = JS_VALUE_GET_STRING(flags);
     unicodeMatching = string_indexof_char(strp, 'u', 0) >= 0 ||
                       string_indexof_char(strp, 'v', 0) >= 0;
+    // (KI port) A plain RegExp (RegExp's own species and exec, flags as compiled, not sticky) splits with its own compiled
+    // pattern, which looks ahead by itself: one search from each place, where the steps below compile a sticky copy
+    // each call and try it at every character. The pieces are the same.
+    if (JS_VALUE_GET_TAG(ctor) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(ctx->regexp_ctor) == JS_TAG_OBJECT &&
+        JS_VALUE_GET_OBJ(ctor) == JS_VALUE_GET_OBJ(ctx->regexp_ctor) &&
+        JS_VALUE_GET_STRING(str)->len > 0 && (fre = js_get_regexp(ctx, rx, false))) {
+        int rf = lre_get_flags(str8(fre->bytecode)), k = 0, r;
+        char want[10];
+        if (rf & LRE_FLAG_INDICES) want[k++] = 'd';
+        if (rf & LRE_FLAG_GLOBAL) want[k++] = 'g';
+        if (rf & LRE_FLAG_IGNORECASE) want[k++] = 'i';
+        if (rf & LRE_FLAG_MULTILINE) want[k++] = 'm';
+        if (rf & LRE_FLAG_DOTALL) want[k++] = 's';
+        if (rf & LRE_FLAG_UNICODE) want[k++] = 'u';
+        if (rf & LRE_FLAG_UNICODE_SETS) want[k++] = 'v';
+        if ((rf & LRE_FLAG_STICKY) || strp->is_wide_char || strp->len != (uint32_t)k ||
+            memcmp(str8(strp), want, k))
+            fre = NULL;
+        else if ((r = js_is_standard_regexp(ctx, rx)) <= 0) {
+            if (r < 0)
+                goto exception;
+            fre = NULL;
+        }
+    }
+    if (fre) {
+        A = JS_NewArray(ctx);
+        if (JS_IsException(A))
+            goto exception;
+        lengthA = 0;
+        if (JS_IsUndefined(argv[1])) {
+            lim = 0xffffffff;
+        } else {
+            if (JS_ToUint32(ctx, &lim, argv[1]) < 0)
+                goto exception;
+            if (lim == 0)
+                goto done;
+        }
+        uint8_t *bc = str8(fre->bytecode);
+        int ac = lre_get_alloc_count(bc), cc = lre_get_capture_count(bc), rc;
+        strp = JS_VALUE_GET_STRING(str);
+        const uint8_t *buf = str8(strp);
+        int shift = strp->is_wide_char;
+        if (ac > 0 && !(fcap = js_malloc(ctx, sizeof(fcap[0]) * ac)))
+            goto exception;
+        p = q = 0;
+        size = strp->len;
+        while (q < size) {
+            rc = lre_exec(fcap, bc, buf, q, size, shift, ctx);
+            if (rc < 0) {
+                if (rc == LRE_RET_TIMEOUT)
+                    JS_ThrowInterrupted(ctx);
+                else if (rc == LRE_RET_MEMORY_ERROR)
+                    JS_ThrowOutOfMemory(ctx);
+                else
+                    JS_ThrowInternalError(ctx, "corrupted bytecode in regexp execution");
+                goto exception;
+            }
+            if (rc != 1)
+                break;
+            uint32_t ms = (fcap[0] - buf) >> shift;
+            e = (fcap[1] - buf) >> shift;
+            if (ms >= size)
+                break;
+            if (e > size)
+                e = size;
+            if (e == p) {
+                q = string_advance_index(strp, ms, unicodeMatching);
+                continue;
+            }
+            sub = js_sub_string(ctx, strp, p, ms);
+            if (JS_IsException(sub))
+                goto exception;
+            if (JS_DefinePropertyValueInt64(ctx, A, lengthA++, sub, JS_PROP_C_W_E | JS_PROP_THROW) < 0)
+                goto exception;
+            if (lengthA == lim)
+                goto done;
+            p = e;
+            for (i = 1; i < cc; i++) {
+                if (fcap[2 * i] == NULL || fcap[2 * i + 1] == NULL)
+                    sub = JS_UNDEFINED;
+                else
+                    sub = js_sub_string(ctx, strp, (fcap[2 * i] - buf) >> shift, (fcap[2 * i + 1] - buf) >> shift);
+                if (JS_IsException(sub))
+                    goto exception;
+                if (JS_DefinePropertyValueInt64(ctx, A, lengthA++, sub, JS_PROP_C_W_E | JS_PROP_THROW) < 0)
+                    goto exception;
+                if (lengthA == lim)
+                    goto done;
+            }
+            q = p;
+        }
+        goto add_tail;
+    }
     if (string_indexof_char(strp, 'y', 0) < 0) {
         flags = JS_ConcatString3(ctx, "", flags, "y");
         if (JS_IsException(flags))
@@ -51145,6 +51240,7 @@ exception:
     JS_FreeValue(ctx, A);
     A = JS_EXCEPTION;
 done:
+    js_free(ctx, fcap);
     JS_FreeValue(ctx, str);
     JS_FreeValue(ctx, ctor);
     JS_FreeValue(ctx, splitter);
