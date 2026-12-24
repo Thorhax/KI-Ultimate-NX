@@ -7,10 +7,18 @@ let gl, clock = 0;
 const num = (s, d = 0) => { const n = parseFloat(s); return Number.isFinite(n) ? n : d; };
 const seen = new Map(); const rgb = (s) => { let c = seen.get(s); if (!c) { if (seen.size > 500) seen.clear(); seen.set(s, c = parse(s)); } return c; };
 const parse = (s) => { const m = /rgba?\(([^)]+)\)/.exec(s); if (m) { const a = m[1].split(',').map(Number); return [a[0] / 255, a[1] / 255, a[2] / 255, a[3] ?? 1]; } if (s && s[0] === '#') { const h = s.length < 6 ? [...s.slice(1)].map((x) => x + x).join('') : s.slice(1); return [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16) / 255).concat(1); } return [1, 1, 1, 1]; };
-const rect = (x, y, w, h, c, a = 1) => { if (w > 0 && h > 0 && a > 0) gl.rect(x, y, w, h, [c[0] * a, c[1] * a, c[2] * a, (c[3] ?? 1) * a]); };   // the renderer wants colours times alpha
+// solid parts and gradients come from one small texture, so a bar's frame, fill and gradient stay one batch (a texture
+// change ends a batch). Its samples are filtered, so each part is surrounded by copies of its own texels and reads as the
+// old 64 x 1 / 1 x 64 ramps and 1 x 1 white did: the ramp across in rows 0-2 (x 0-63, x 64 = x 63), the ramp down in columns
+// 66-68 (y 0-63, y 64 = y 63), white at 70-72 x 0-2 (its middle texel drawn)
+const RW = 80, RH = 66; let sheet = null; const sheetTex = () => { if (!sheet) { const c = new ImageData(RW, RH), d = c.data, at = (x, y, a) => { const i = (y * RW + x) * 4; d[i] = d[i + 1] = d[i + 2] = 255; d[i + 3] = a; }, ramp = (i) => Math.round((Math.min(i, 63) + .5) / 64 * 255);
+  for (let i = 0; i <= 64; i++) for (let k = 0; k < 3; k++) { at(i, k, ramp(i)); at(66 + k, i, ramp(i)); } for (let x = 70; x < 73; x++) for (let y = 0; y < 3; y++) at(x, y, 255); sheet = gl.texture(c); } return sheet; };
+const WU0 = 71 / RW, WU1 = 72 / RW, WV0 = 1 / RH, WV1 = 2 / RH;
+const solid = (x, y, w, h, t, st, sb) => gl.quad_(sheetTex(), x, y, w, h, WU0, WV0, WU1, WV1, t, st, sb);
+const rect = (x, y, w, h, c, a = 1) => { if (w > 0 && h > 0 && a > 0) solid(x, y, w, h, [c[0] * a, c[1] * a, c[2] * a, (c[3] ?? 1) * a]); };   // the renderer wants colours times alpha
 // gradients: the first colour, then a texture whose alpha runs 0..1 tinted with the second (two quads)
 let ramps = null; const ramp = (vertical) => { if (!ramps) ramps = [0, 1].map((v) => { const c = new ImageData(v ? 1 : 64, v ? 64 : 1); for (let i = 0; i < 64; i++) c.data.fill(255, i * 4, i * 4 + 3), c.data[i * 4 + 3] = Math.round((i + .5) / 64 * 255); return gl.texture(c); }); return ramps[vertical ? 1 : 0]; };
-const blend = (x, y, w, h, A, B, vertical, o, al = 1) => { if (w <= 0 || h <= 0) return; gl.draw(gl.white, x, y, w, h, { ...o, tint: [A[0] * al, A[1] * al, A[2] * al, al] }); gl.draw(ramp(vertical), x, y, w, h, { ...o, tint: [B[0] * al, B[1] * al, B[2] * al, al] }); };
+const blend = (x, y, w, h, A, B, vertical, o, al = 1) => { if (w <= 0 || h <= 0) return; const st = o?.shearTop || 0, sb = o?.shearBottom || 0; solid(x, y, w, h, [A[0] * al, A[1] * al, A[2] * al, al], st, sb); const T = sheetTex(), t = [B[0] * al, B[1] * al, B[2] * al, al]; if (vertical) gl.quad_(T, x, y, w, h, 67 / RW, 0, 68 / RW, 64 / RH, t, st, sb); else gl.quad_(T, x, y, w, h, 0, 1 / RH, 64 / RW, 2 / RH, t, st, sb); };
 const across = (x, y, w, h, A, B) => blend(x, y, w, h, A, B, false);
 const down = (x, y, w, h, stops, skew) => { for (let k = 1; k < stops.length; k++) { const [a, A] = stops[k - 1], [b, B] = stops[k]; blend(x, y + h * a, w, h * (b - a), A, B, true, skew ? { shearTop: skew * (.5 - a), shearBottom: skew * (.5 - b) } : undefined); } };
 const pic = (url) => { let p = pics.get(url); if (!p) { pics.set(url, p = { t: null }); const i = new Image(); i.onload = () => { p.t = gl.texture(i); p.w = i.naturalWidth; p.h = i.naturalHeight; }; i.src = url; } return p.t ? p : null; };
@@ -51,7 +59,7 @@ function side(t, i) {
   const pips = /:\d+\/\d+:/.test(p.meterKey) ? p.meterKey === p.pipKey_ ? p.pips_ : (p.pipKey_ = p.meterKey, p.pips_ = p.meter.querySelectorAll('.nt-pips b')) : []; if (pips.length) { const skull = pips[0].className.includes('skull'), w = skull ? 26 : game === 1 ? 34 : 20, h = skull ? 26 : game === 1 ? 12 : 20; let X = right ? m : m + 4;
     pips.forEach((b, n) => { const on = /\bon\b/.test(b.className), px = right ? X - w : X, py = 109 - h / 2, img = skull && b.querySelector('img'); X += (right ? -1 : 1) * (w + 3);
       if (img) { const g = pic(img.getAttribute('src') || img.src); if (g) gl.draw(g.t, px, py, w, h, { tint: on ? [1, 1, 1, 1] : [.2, .2, .2, .2] }); return; }
-      const s = game === 1 ? h * .53 : 0, sh = { shearTop: s / 2, shearBottom: -s / 2 }, slab = (x0, y0, w0, h0, c, top, bot) => gl.draw(gl.white, x0, y0, w0, h0, { tint: c, shearTop: top, shearBottom: bot });
+      const s = game === 1 ? h * .53 : 0, sh = { shearTop: s / 2, shearBottom: -s / 2 }, slab = (x0, y0, w0, h0, c, top, bot) => solid(x0, y0, w0, h0, c, top, bot);
       slab(px, py, w, h, on ? rgb('#f6e8ff') : rgb('#6b4fa0'), s / 2, -s / 2); down(px + 1, py + 1, w - 2, h - 2, on ? ON : OFF, s * (h - 2) / h); });
     const n = p.meter.querySelector('.nt-pips strong'); if (n) text(n.textContent, X + (right ? -6 : 6), 109, 20, { color: '#efe7d2', align: right ? 'right' : 'left' }); }
   // KI2 fighters: parry and throw icons at the clock end, struck out against a KI1 fighter

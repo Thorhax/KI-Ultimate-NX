@@ -11,6 +11,7 @@
 #include <math.h>
 #include <time.h>
 #include <sys/stat.h>
+#include <dirent.h>
 #include <unistd.h>
 #include "quickjs.h"
 #include "gfx.h"
@@ -36,7 +37,7 @@ JSValue js_arc(JSContext *c, JSValueConst t, int n, JSValueConst *v); JSValue js
 #endif
 
 static char root[256] = "sdmc:/switch/ki-ultimate";
-static char query[512] = "?match=ki1_jago,ki2_jago&cpu1&artpng&on=ki1:10&debug";
+static char query[512] = "?";   // normal play; test options come from native/query.txt (Switch) or the command line (PC)
 static int max_frames;
 static bool quit;
 
@@ -165,12 +166,23 @@ static JSValue js_size(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
     struct stat st; return JS_NewInt64(c, stat(p, &st) || !S_ISREG(st.st_mode) ? -1 : (int64_t)st.st_size);
 }
 static uint8_t *bytes_of(JSContext *c, JSValueConst v, size_t *len);
+// a file for writing; folders on its path that are not there yet are made (downloads/ for exported replays)
+static FILE *open_w(char *p) { FILE *f = fopen(p, "wb"); if (f) return f;
+    for (char *q = strchr(p + 1, '/'); q; q = strchr(q + 1, '/')) { if (q > p && q[-1] == ':') continue; *q = 0; mkdir(p, 0777); *q = '/'; } return fopen(p, "wb"); }
 static JSValue js_write(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
     char p[768]; const char *s = JS_ToCString(c, v[0]); full(p, sizeof p, s); JS_FreeCString(c, s);
-    size_t len; if (!JS_IsString(v[1])) { uint8_t *b = bytes_of(c, v[1], &len); FILE *f = b ? fopen(p, "wb") : NULL; if (f) { fwrite(b, 1, len, f); fclose(f); } return JS_UNDEFINED; }
-    const char *d = JS_ToCStringLen(c, &len, v[1]); FILE *f = fopen(p, "wb"); if (f) { fwrite(d, 1, len, f); fclose(f); } JS_FreeCString(c, d);
+    size_t len; if (!JS_IsString(v[1])) { uint8_t *b = bytes_of(c, v[1], &len); FILE *f = b ? open_w(p) : NULL; if (f) { fwrite(b, 1, len, f); fclose(f); } return JS_NewBool(c, f != NULL); }
+    const char *d = JS_ToCStringLen(c, &len, v[1]); FILE *f = open_w(p); if (f) { fwrite(d, 1, len, f); fclose(f); } JS_FreeCString(c, d);
     return JS_NewBool(c, f != NULL);
 }
+// list(folder): the files and folders in one of the game's folders, [{name, size, mtime (ms), dir}], or null when it is not there
+static JSValue js_list(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
+    char p[768], q[1024]; const char *s = JS_ToCString(c, v[0]); full(p, sizeof p, s); JS_FreeCString(c, s); DIR *d = opendir(p); if (!d) return JS_NULL;
+    JSValue a = JS_NewArray(c); uint32_t i = 0; struct dirent *e;
+    while ((e = readdir(d))) { if (e->d_name[0] == '.') continue; struct stat st; snprintf(q, sizeof q, "%s/%s", p, e->d_name); if (stat(q, &st)) continue;
+        JSValue o = JS_NewObject(c); JS_SetPropertyStr(c, o, "name", JS_NewString(c, e->d_name)); JS_SetPropertyStr(c, o, "size", JS_NewInt64(c, (int64_t)st.st_size));
+        JS_SetPropertyStr(c, o, "mtime", JS_NewFloat64(c, (double)st.st_mtime * 1000)); JS_SetPropertyStr(c, o, "dir", JS_NewBool(c, S_ISDIR(st.st_mode))); JS_SetPropertyUint32(c, a, i++, o); }
+    closedir(d); return a; }
 static JSValue js_text(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // UTF-8 bytes -> string
     size_t len, off = 0, bpe; uint8_t *b = JS_GetTypedArrayType(v[0]) >= 0 ? NULL : JS_GetArrayBuffer(c, &len, v[0]);
     if (!b) { JS_FreeValue(c, JS_GetException(c)); JSValue a = JS_GetTypedArrayBuffer(c, v[0], &off, &len, &bpe); if (JS_IsException(a)) return a; size_t l; b = JS_GetArrayBuffer(c, &l, a) + off; JS_FreeValue(c, a); }
@@ -818,7 +830,9 @@ JSValue JS_DebugCounts(JSContext *ctx);
 GLF(js_debug_counts) { return JS_DebugCounts(c); }
 #endif
 // memory by kind, MB: script heap (QuickJS's own count), ArrayBuffers in it, objects (count), decoded pictures, decoded sound, GPU texture blocks
+// memParts(true): what a full collection walks instead (objects, properties, array elements, functions, shapes)
 GLF(js_mem_parts) { JSMemoryUsage u; JS_ComputeMemoryUsage(JS_GetRuntime(c), &u); char b[300];
+    if (n > 0 && JS_ToBool(c, v[0])) { snprintf(b, sizeof b, "objects %lld, properties %lld, arrays %lld with %lld elements, functions %lld (bytecode %lld), shapes %lld, memory blocks %lld", (long long)u.obj_count, (long long)u.prop_count, (long long)u.fast_array_count, (long long)u.fast_array_elements, (long long)u.js_func_count, (long long)u.js_func_code_size, (long long)u.shape_count, (long long)u.malloc_count); return JS_NewString(c, b); }
     snprintf(b, sizeof b, "script %.0f MB (buffers %.0f MB, %lld objects, %lld strings %.0f MB), pictures %.0f MB, sound %.0f MB, gpu blocks %.0f MB, host buffers %.0f MB", u.malloc_size / 1048576., u.binary_object_size / 1048576., (long long)u.obj_count, (long long)u.str_count, u.str_size / 1048576., bitmap_bytes / 1048576., sound_bytes / 1048576., gfx_block_mb(), ext_bytes / 1048576.);
     return JS_NewString(c, b); }
 static void report(JSContext *c, const char *where) { JSValue e = JS_GetException(c), k = JS_GetPropertyStr(c, e, "stack"); const char *m = JS_ToCString(c, e), *st = JS_ToCString(c, k);
@@ -960,11 +974,13 @@ static void input_thread(void *a) { PadState p; padInitializeDefault(&p); while 
 static double lw_js, lw_sleep;   // the loading window's time in timers / decoded pictures, and asleep waiting for them (the stats line)
 static double t_main;   // start-up times: "start: ..." lines
 static double call_t; static int hang_ms;   // KI_HANG=<ms> (PC): stop any one call into the game after that long and say where it was
-// KI_PROF=<file> (PC) or &prof in the options: where the script is, sampled every 4 ms inside calls longer than 60 ms: "<ms into the call>|<stack>"
+// KI_PROF=<file> (PC) or &prof in the options: where the script is, sampled every 4 ms inside calls longer than 60 ms (&prof=N: N ms;
+// &proffrom=F: from frame F on; &profdepth=D: D lines of stack, 7 by default, with Error.stackTraceLimit raised to match):
+// "<ms into the call>@<frame>|<stack>"
 static FILE *prof; static double prof_t;
 static int prof_frame;   // the frame a profile sample was taken in (prof.txt: ms@frame|stack)
 static void sample(JSContext *c) { double t = now_ms(); static double least; static int from; if (!least) { const char *q = strstr(query, "&prof="); least = q ? atof(q + 6) : 60; q = strstr(query, "&proffrom="); from = q ? atoi(q + 10) : 0; } if (prof_frame < from) return; /* &proffrom=N: only from the Nth frame shown */ if (t - call_t < least || t - prof_t < 2) return; prof_t = t; static JSValue fn; static bool in; if (in) return; in = true; if (!JS_IsObject(fn)) { const char *q = "(() => new Error().stack)"; fn = JS_Eval(c, q, strlen(q), "prof", 0); } JSValue e = JS_UNDEFINED, k = JS_Call(c, fn, JS_UNDEFINED, 0, NULL); in = false; const char *z = JS_ToCString(c, k);
-    if (z) { fprintf(prof, "%.0f@%d|", t - call_t, prof_frame); int lines = 0; for (const char *q = z; *q && lines < 7; q++) { if (*q == '\n') { lines++; fputc(';', prof); } else fputc(*q, prof); } fputc('\n', prof); JS_FreeCString(c, z); } JS_FreeValue(c, k); JS_FreeValue(c, e); }
+    if (z) { fprintf(prof, "%.0f@%d|", t - call_t, prof_frame); int lines = 0; static int depth; if (!depth) { const char *d = strstr(query, "&profdepth="); depth = d ? atoi(d + 11) : 7; if (depth < 1) depth = 7; } for (const char *q = z; *q && lines < depth; q++) { if (*q == '\n') { lines++; fputc(';', prof); } else fputc(*q, prof); } fputc('\n', prof); JS_FreeCString(c, z); } JS_FreeValue(c, k); JS_FreeValue(c, e); }
 static int watchdog(JSContext *c, void *o) { if (prof) sample(c); if (!hang_ms || now_ms() - call_t < hang_ms) return 0; call_t = now_ms(); say("watchdog:"); return 1; }
 static void jobs(JSRuntime *rt) { JSContext *c; int r; call_t = now_ms(); while ((r = JS_ExecutePendingJob(rt, &c))) { if (r < 0) report(c, "promise job"); } }
 #ifdef __SWITCH__
@@ -982,7 +998,7 @@ static void game(void *arg) {
     JS_NewClassID(rt, &bitmap_id); JS_NewClass(rt, bitmap_id, &bitmap_class); JS_NewClassID(rt, &sound_id); JS_NewClass(rt, sound_id, &sound_class); JS_SetClassProto(c, sound_id, JS_NewObject(c)); JSValue bp = JS_NewObject(c);
     JS_SetPropertyStr(c, bp, "close", JS_NewCFunction(c, js_bitmap_close, "close", 0)); JS_SetPropertyStr(c, bp, "pixels", JS_NewCFunction(c, js_bitmap_pixels, "pixels", 0)); JS_SetClassProto(c, bitmap_id, bp);
     JS_SetPropertyFunctionList(c, gl, gl_functions, sizeof gl_functions / sizeof *gl_functions);
-    static const JSCFunctionListEntry fns[] = {E("read", js_read, 1), E("size", js_size, 1), E("wsOpen", js_ws_open, 2), E("wsSend", js_ws_send, 2), E("wsClose", js_ws_close, 3), E("http", js_http, 5), E("netCancel", js_net_cancel, 1), E("netPoll", js_net_poll, 1), E("random", js_random, 1), E("keyboard", js_keyboard, 3), E("fnv16", js_fnv16, 2), E("fnvBytes", js_fnv_bytes, 2), E("write", js_write, 2), E("text", js_text, 1), E("bytes", js_bytes, 1), E("gunzip", js_gunzip, 1), E("inflate", js_inflate, 4), E("bitmap", js_bitmap, 4), E("decode", js_decode, 2),
+    static const JSCFunctionListEntry fns[] = {E("read", js_read, 1), E("size", js_size, 1), E("wsOpen", js_ws_open, 2), E("wsSend", js_ws_send, 2), E("wsClose", js_ws_close, 3), E("http", js_http, 5), E("netCancel", js_net_cancel, 1), E("netPoll", js_net_poll, 1), E("random", js_random, 1), E("keyboard", js_keyboard, 3), E("fnv16", js_fnv16, 2), E("fnvBytes", js_fnv_bytes, 2), E("write", js_write, 2), E("list", js_list, 1), E("text", js_text, 1), E("bytes", js_bytes, 1), E("gunzip", js_gunzip, 1), E("inflate", js_inflate, 4), E("bitmap", js_bitmap, 4), E("decode", js_decode, 2),
         E("decoded", js_decoded, 1), E("artFrame", js_art_frame, 4), E("pad", js_pad, 0), E("now", js_now, 0), E("print", js_print, 1), E("quit", js_quit, 0), E("run", js_run, 2), E("sourceHash", js_source_hash, 1), E("strokePrefix", js_stroke_prefix, 8), E("qbcTidy", js_qbc_tidy, 0), E("stats", js_stats, 0), E("mem", js_mem, 0), E("memParts", js_mem_parts, 0)
 #ifdef QJS_REFERRERS
         , E("debugPath", js_debug_path, 1), E("debugCounts", js_debug_counts, 0)
