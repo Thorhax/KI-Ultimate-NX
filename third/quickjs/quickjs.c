@@ -65404,6 +65404,31 @@ static void ref_desc_(JSContext *ctx, JSGCObjectHeader *gp, char *out, int n) {
     case JS_GC_OBJ_TYPE_ASYNC_FUNCTION: snprintf(out, n, "async frame"); break;
     case JS_GC_OBJ_TYPE_JS_CONTEXT: snprintf(out, n, "context"); break;
     default: snprintf(out, n, "gc type %d", JS_GC_TYPE(gp)); } }
+/* (KI port, diagnostics only) JS_DebugCounts: the GC list by kind; objects by class, closures by function, plain objects by shape size */
+JSValue JS_DebugCounts(JSContext *ctx) {
+    JSRuntime *rt = ctx->rt; static char out[16000]; int o = 0; struct list_head *el; int kinds[8] = {0}; int cls[256] = {0};
+    enum { NF = 4096 }; static JSFunctionBytecode *fb[NF]; static int fn[NF]; int nf = 0; int props[66] = {0};
+    list_for_each(el, &rt->gc_obj_list) { JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link); int k = JS_GC_TYPE(gp); if (k < 8) kinds[k]++;
+        if (k == JS_GC_OBJ_TYPE_JS_OBJECT) { JSObject *p = (JSObject *)gp; if (p->class_id < 256) cls[p->class_id]++;
+            if (p->class_id == JS_CLASS_OBJECT) { int n = p->shape->prop_count; props[n > 64 ? 65 : n]++; }
+            if (p->class_id == JS_CLASS_BYTECODE_FUNCTION && p->u.func.function_bytecode) { JSFunctionBytecode *b = p->u.func.function_bytecode; int i; for (i = 0; i < nf; i++) if (fb[i] == b) break; if (i == nf && nf < NF) { fb[nf] = b; fn[nf++] = 0; } if (i < NF) fn[i]++; } } }
+    o += snprintf(out + o, sizeof out - o, "objects %d bytecode %d shapes %d var_refs %d async %d contexts %d\nclasses:", kinds[0], kinds[1], kinds[2], kinds[3], kinds[4], kinds[5]);
+    char b1[64], b2[160];
+    for (int r = 0; r < 14; r++) { int best = -1; for (int i = 0; i < 256; i++) if (cls[i] && (best < 0 || cls[i] > cls[best])) best = i; if (best < 0) break;
+        o += snprintf(out + o, sizeof out - o, " %s %d", JS_AtomGetStr(ctx, b1, sizeof b1, rt->class_array[best].class_name), cls[best]); cls[best] = 0; }
+    o += snprintf(out + o, sizeof out - o, "\nplain objects by property count:"); for (int i = 0; i < 66; i++) if (props[i] > 500) o += snprintf(out + o, sizeof out - o, " %d:%d", i, props[i]);
+    { enum { NS = 8192 }; static JSShape *sp[NS]; static int sn[NS]; int ns = 0;
+      list_for_each(el, &rt->gc_obj_list) { JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link); if (JS_GC_TYPE(gp) != JS_GC_OBJ_TYPE_JS_OBJECT) continue; JSObject *p = (JSObject *)gp;
+        if (p->class_id != JS_CLASS_OBJECT && p->class_id != JS_CLASS_ARRAY) continue; int i; for (i = 0; i < ns; i++) if (sp[i] == p->shape) break; if (i == ns && ns < NS) { sp[ns] = p->shape; sn[ns++] = 0; } if (i < NS) sn[i]++; }
+      o += snprintf(out + o, sizeof out - o, "\nshapes (plain objects / arrays):");
+      for (int r = 0; r < 16; r++) { int best = -1; for (int i = 0; i < ns; i++) if (sn[i] && (best < 0 || sn[i] > sn[best])) best = i; if (best < 0) break;
+        JSShape *sh = sp[best]; o += snprintf(out + o, sizeof out - o, "\n  %d {", sn[best]); JSShapeProperty *pr = get_shape_prop(sh);
+        for (int k = 0; k < sh->prop_count && k < 14; k++) if (pr[k].atom != JS_ATOM_NULL) o += snprintf(out + o, sizeof out - o, "%s,", JS_AtomGetStr(ctx, b1, sizeof b1, pr[k].atom));
+        o += snprintf(out + o, sizeof out - o, "}"); sn[best] = 0; } }
+    o += snprintf(out + o, sizeof out - o, "\nclosures:");
+    for (int r = 0; r < 25; r++) { int best = -1; for (int i = 0; i < nf; i++) if (fn[i] && (best < 0 || fn[i] > fn[best])) best = i; if (best < 0) break;
+        o += snprintf(out + o, sizeof out - o, "\n  %d %s (%s:%d)", fn[best], JS_AtomGetStr(ctx, b1, sizeof b1, fb[best]->func_name), JS_AtomGetStr(ctx, b2, sizeof b2, fb[best]->filename), fb[best]->line_num); fn[best] = 0; }
+    return JS_NewString(ctx, out); }
 JSValue JS_DebugPath(JSContext *ctx, JSValueConst v, int max) {
     JSRuntime *rt = ctx->rt; if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT) return JS_NewString(ctx, "not an object");
     JSGCObjectHeader *cur = (JSGCObjectHeader *)JS_VALUE_GET_OBJ(v); static JSGCObjectHeader *seen[512]; int ns = 0; static char out[24000]; int o = 0; char d[300];
