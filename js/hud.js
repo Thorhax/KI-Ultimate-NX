@@ -15,16 +15,21 @@ const across = (x, y, w, h, A, B) => blend(x, y, w, h, A, B, false);
 const down = (x, y, w, h, stops, skew) => { for (let k = 1; k < stops.length; k++) { const [a, A] = stops[k - 1], [b, B] = stops[k]; blend(x, y + h * a, w, h * (b - a), A, B, true, skew ? { shearTop: skew * (.5 - a), shearBottom: skew * (.5 - b) } : undefined); } };
 const pic = (url) => { let p = pics.get(url); if (!p) { pics.set(url, p = { t: null }); const i = new Image(); i.onload = () => { p.t = gl.texture(i); p.w = i.naturalWidth; p.h = i.naturalHeight; }; i.src = url; } return p.t ? p : null; };
 const canvasTex = (c) => { let t = canvases.get(c); if (!t) canvases.set(c, t = gl.texture(c)); return t; };
-function text(s, x, y, px, { color = '#fff', align = 'left', shadow = '#000', dx = 2, dy = 2, font = '"Segoe UI"', alpha = 1 } = {}) {   // y = the middle of the line
-  if (!s) return 0; const key = [s, px, color, shadow, dx, dy, font].join('|'); let t = texts.get(key);
+function text(s, x, y, px, o = {}) {   // y = the middle of the line
+  if (!s) return 0; const t = textTex(s, px, o), { align = 'left', alpha = 1 } = o;
+  t.used = clock; const X = align === 'center' ? x - t.adv / 2 : align === 'right' ? x - t.adv : x; gl.draw(t.tex, Math.round((X - t.pad) * K) / K, Math.round((y - t.h / 2) * K) / K, t.w, t.h, { tint: [alpha, alpha, alpha, alpha] }); return t.adv; }
+// the picture of a text, kept (its adv: the width it takes, to place it before drawing)
+function textTex(s, px, { color = '#fff', shadow = '#000', dx = 2, dy = 2, font = '"Segoe UI"' } = {}) {
+  const key = [s, px, color, shadow, dx, dy, font].join('|'); let t = texts.get(key);
   if (!t) { if (texts.size > 80) { for (const [k, o] of texts) if (o.used < clock - 120) { gl.free(o.tex); texts.delete(k); } }
     const c = document.createElement('canvas'), g = c.getContext('2d'), f = Math.round(px * K) + 'px ' + font; g.font = f; const m = g.measureText(s), pad = 4; c.width = Math.ceil(m.width + Math.abs(dx) * K) + pad * 2; c.height = Math.ceil(px * K * 1.5) + pad; g.font = f; const base = Math.round(c.height / 2 + px * K * .36);
     if (shadow) { g.fillStyle = shadow; g.fillText(s, pad + dx * K, base + dy * K); } g.fillStyle = color; g.fillText(s, pad, base); t = { tex: gl.texture(c), w: c.width / K, h: c.height / K, adv: m.width / K, pad: pad / K }; texts.set(key, t); }
-  t.used = clock; const X = align === 'center' ? x - t.adv / 2 : align === 'right' ? x - t.adv : x; gl.draw(t.tex, Math.round((X - t.pad) * K) / K, Math.round((y - t.h / 2) * K) / K, t.w, t.h, { tint: [alpha, alpha, alpha, alpha] }); return t.adv; }
+  t.used = clock; return t; }
 // a line of the arcade's own letters: <img> glyphs and <span class="sp"> spaces, <br> between lines
+// a text's line breaks (the Dad announcer's callout: its name, then the hits, in a white-space: pre-line box) start lines
 function letters(el, x, y, h, right, em) {
-  const lines = [[]]; const walk = (n) => { for (const c of n.childNodes) { const tag = c.localName; if (tag === 'br') lines.push([]); else if (tag === 'img') lines[lines.length - 1].push(pic(c.getAttribute('src') || c.src)); else if (c.className === 'sp') lines[lines.length - 1].push(em / 2); else if (c.className === 'nt-localized-glyphs' || c.nodeType === 3) { if (c.textContent.trim()) lines[lines.length - 1].push(c.textContent); } else if (c.childNodes) walk(c); } }; walk(el);
-  for (const l of lines) { const width = (g) => typeof g === 'number' ? g : typeof g === 'string' ? g.length * em * .6 : g ? g.w * h / g.h : 0; let w = 0; for (const g of l) w += width(g); let X = right ? x - w : x;
+  const lines = [[]]; const walk = (n) => { for (const c of n.childNodes) { const tag = c.localName; if (tag === 'br') lines.push([]); else if (tag === 'img') lines[lines.length - 1].push(pic(c.getAttribute('src') || c.src)); else if (c.className === 'sp') lines[lines.length - 1].push(em / 2); else if (c.className === 'nt-localized-glyphs' || c.nodeType === 3) { const parts = c.textContent.split('\n'); for (let i = 0; i < parts.length; i++) { if (i) lines.push([]); if (parts[i].trim()) lines[lines.length - 1].push(parts[i]); } } else if (c.childNodes) walk(c); } }; walk(el);
+  for (const l of lines) { const width = (g) => typeof g === 'number' ? g : typeof g === 'string' ? textTex(g, em, { color: '#ffe4a3' }).adv : g ? g.w * h / g.h : 0; let w = 0; for (const g of l) w += width(g); let X = right ? x - w : x;
     for (const g of l) { if (typeof g === 'string') text(g, X, y + h / 2, em, { color: '#ffe4a3' }); else if (g?.t) gl.draw(g.t, X, y, g.w * h / g.h, h, { add: true }); X += width(g); } y += em * 1.05; } gl.mode(false); return lines.length; }
 
 const BORDER = rgb('#e0bf87'), OFF = [[0, rgb('#1c1030')], [1, rgb('#0b0616')]], ON = [[0, rgb('#f2d8ff')], [.4, rgb('#b56cff')], [1, rgb('#6a1fc0')]];
