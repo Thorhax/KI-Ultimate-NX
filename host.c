@@ -143,6 +143,10 @@ static JSValue js_fnv16(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
     while (p < e) { uint32_t cp; if (*p < 0x80) cp = *p++; else if ((*p & 0xE0) == 0xC0 && p + 1 < e) { cp = (p[0] & 31) << 6 | (p[1] & 63); p += 2; } else if ((*p & 0xF0) == 0xE0 && p + 2 < e) { cp = (p[0] & 15) << 12 | (p[1] & 63) << 6 | (p[2] & 63); p += 3; } else if ((*p & 0xF8) == 0xF0 && p + 3 < e) { cp = (p[0] & 7) << 18 | (p[1] & 63) << 12 | (p[2] & 63) << 6 | (p[3] & 63); p += 4; } else cp = *p++;
         if (cp >= 0x10000) { cp -= 0x10000; h = (h ^ (0xD800 | cp >> 10)) * 16777619u; h = (h ^ (0xDC00 | (cp & 0x3FF))) * 16777619u; } else h = (h ^ cp) * 16777619u; }
     JS_FreeCString(c, s); return JS_NewInt32(c, (int32_t)h); }
+// fnvBytes(bytes, hash): the same FNV-1a over an array's bytes (rollback.js digest(): the world's state, twice a frame online)
+static JSValue js_fnv_bytes(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
+    uint32_t h = 2166136261u; if (n > 1) { int32_t x; JS_ToInt32(c, &x, v[1]); h = (uint32_t)x; } size_t len; const uint8_t *p = bytes_of(c, v[0], &len); if (!p && len) return JS_EXCEPTION;
+    for (size_t i = 0; i < len; i++) h = (h ^ p[i]) * 16777619u; return JS_NewInt32(c, (int32_t)h); }
 // keyboard(header, text, max): the system's software keyboard (online name, an invite); null when cancelled. On the PC:
 // KI_KBD's text (tests), else null
 static JSValue js_keyboard(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
@@ -978,7 +982,7 @@ static void game(void *arg) {
     JS_NewClassID(rt, &bitmap_id); JS_NewClass(rt, bitmap_id, &bitmap_class); JS_NewClassID(rt, &sound_id); JS_NewClass(rt, sound_id, &sound_class); JS_SetClassProto(c, sound_id, JS_NewObject(c)); JSValue bp = JS_NewObject(c);
     JS_SetPropertyStr(c, bp, "close", JS_NewCFunction(c, js_bitmap_close, "close", 0)); JS_SetPropertyStr(c, bp, "pixels", JS_NewCFunction(c, js_bitmap_pixels, "pixels", 0)); JS_SetClassProto(c, bitmap_id, bp);
     JS_SetPropertyFunctionList(c, gl, gl_functions, sizeof gl_functions / sizeof *gl_functions);
-    static const JSCFunctionListEntry fns[] = {E("read", js_read, 1), E("size", js_size, 1), E("wsOpen", js_ws_open, 2), E("wsSend", js_ws_send, 2), E("wsClose", js_ws_close, 3), E("http", js_http, 5), E("netCancel", js_net_cancel, 1), E("netPoll", js_net_poll, 1), E("random", js_random, 1), E("keyboard", js_keyboard, 3), E("fnv16", js_fnv16, 2), E("write", js_write, 2), E("text", js_text, 1), E("bytes", js_bytes, 1), E("gunzip", js_gunzip, 1), E("inflate", js_inflate, 4), E("bitmap", js_bitmap, 4), E("decode", js_decode, 2),
+    static const JSCFunctionListEntry fns[] = {E("read", js_read, 1), E("size", js_size, 1), E("wsOpen", js_ws_open, 2), E("wsSend", js_ws_send, 2), E("wsClose", js_ws_close, 3), E("http", js_http, 5), E("netCancel", js_net_cancel, 1), E("netPoll", js_net_poll, 1), E("random", js_random, 1), E("keyboard", js_keyboard, 3), E("fnv16", js_fnv16, 2), E("fnvBytes", js_fnv_bytes, 2), E("write", js_write, 2), E("text", js_text, 1), E("bytes", js_bytes, 1), E("gunzip", js_gunzip, 1), E("inflate", js_inflate, 4), E("bitmap", js_bitmap, 4), E("decode", js_decode, 2),
         E("decoded", js_decoded, 1), E("artFrame", js_art_frame, 4), E("pad", js_pad, 0), E("now", js_now, 0), E("print", js_print, 1), E("quit", js_quit, 0), E("run", js_run, 2), E("sourceHash", js_source_hash, 1), E("strokePrefix", js_stroke_prefix, 8), E("qbcTidy", js_qbc_tidy, 0), E("stats", js_stats, 0), E("mem", js_mem, 0), E("memParts", js_mem_parts, 0)
 #ifdef QJS_REFERRERS
         , E("debugPath", js_debug_path, 1), E("debugCounts", js_debug_counts, 0)

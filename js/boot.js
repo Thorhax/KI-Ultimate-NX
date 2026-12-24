@@ -218,11 +218,16 @@
   // Leaderboards: no web browser to open kiultimate.com in
   (PATCH['js/ui/leaderboards.js'] ||= []).push(["{id:'local',label:'This PC'}];", "{id:'local',label:globalThis.nx?'This Console':'This PC'}];"],
     ["{key:'a',label:'Open on kiultimate.com',act:()=>this.website()},", "...(globalThis.nx?[]:[{key:'a',label:'Open on kiultimate.com',act:()=>this.website()}]),"], ['if(nw&PICK)this.website();', 'if(nw&PICK&&!globalThis.nx)this.website();']);
+  // the rollback's world hash (twice a match frame: the confirmed world and the predicted one): its byte loops in C
+  (PATCH['js/netplay/rollback.js'] ||= []).push(['    function add(text) {', '    function add(text) { if (globalThis.nx) { hash = nx.fnv16(text, hash); return; }'],
+    ['    function bytes(view) {', '    function bytes(view) { if (globalThis.nx) { hash = nx.fnvBytes(new Uint8Array(view.buffer, view.byteOffset, view.byteLength), hash); return; }']);
   // the room's panel: no mouse for its Leave button (hold − instead, boot.js eachFrame_), no clipboard for Copy invite: the
   // invite is shown whole; the per-frame diagnostics line is left out (it would repaint the page every frame of a fight)
   (PATCH['js/netplay/versus.js'] ||= []).push(["leave.textContent = 'Leave';", "leave.textContent = globalThis.nx ? 'Hold − to leave' : 'Leave'; if (globalThis.nx) this.diagnostics.hidden = true;"],
     ['this.invite.href = link.href;', "this.invite.href = link.href; if (globalThis.nx) this.invite.textContent = 'Room code ' + room + (this.remoteRelay ? ' · invite: ' + location.origin + '/?netplay&room=' + room + '&relay=' + this.remoteRelay : '');"],
     ["this.invite.hidden = this.copy.hidden = this.publicRoom;", "this.invite.hidden = this.copy.hidden = this.publicRoom; if (globalThis.nx) this.copy.hidden = true;"],
+    // the diagnostics line (hidden here) is written every match frame: kept as text, not in the page, so the page is not laid out anew each frame
+    ["this.diagnostics.textContent = 'Frame ' + confirmed.t", "(globalThis.nx ? (this.diagBox_ ||= {}) : this.diagnostics).textContent = 'Frame ' + confirmed.t"],
     ['for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 16777619);', 'if (globalThis.nx) hash = nx.fnv16(text, hash); else for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 16777619);'],
     ["get() { try { return localStorage.getItem('kiu.netplayDirect') !== 'off'; } catch { return true; } },", "get() { if (globalThis.nx) return false; try { return localStorage.getItem('kiu.netplayDirect') !== 'off'; } catch { return true; } },"]);
   // going to /?netplay… (the online menus open their rooms so: a new page in a browser) is done in place, as main.js does at
@@ -320,7 +325,7 @@
   if (/startlog/.test(nx.query)) { stT_('the game\'s scripts'); startLog_(); }
   const err = document.getElementById('err'); let shown = '', was = '';
   // a fight draws its own HUD (hud.js); of the page only the menus and the result screen over it are painted
-  const overlays = (t) => { if (!t.loadingComplete) return null; const m = t.menu, o = [], np = globalThis.__app?.netplay; if (np?.panel && !np.panel.hidden && np.panel.isConnected) o.push(np.panel); if (t.postFight && !t.postFight.hidden) o.push(t.postFight); if (m) { for (const k of m.menus || [m]) if (k?.el) o.push(k.el); for (const l of m.lanes || []) if (l?.entry?.el) o.push(l.entry.el); } return o.length ? o : null; };
+  const overlays = (t) => { if (!t.loadingComplete) return null; const m = t.menu, o = []; if (t.postFight && !t.postFight.hidden) o.push(t.postFight); if (m) { for (const k of m.menus || [m]) if (k?.el) o.push(k.el); for (const l of m.lanes || []) if (l?.entry?.el) o.push(l.entry.el); } return o.length ? o : null; };
   // the menus' shared DCS boards keep on each channel the panning of the last clip it played (a fighter's place: the fight it came
   // from, until another clip plays there), and the narrator the last menu it read: at each change to a screen that is not a
   // fight, the boards' panning is let go (a clip still sounding keeps where it is) and so are menus no longer shown. ?keepold

@@ -35,7 +35,7 @@ function letters(el, x, y, h, right, em) {
 const BORDER = rgb('#e0bf87'), OFF = [[0, rgb('#1c1030')], [1, rgb('#0b0616')]], ON = [[0, rgb('#f2d8ff')], [.4, rgb('#b56cff')], [1, rgb('#6a1fc0')]];
 function side(t, i) {
   const p = t.panels[i], a = t.actors[i], x = i ? 1050 : 300, W = 570, right = i === 1, edge = i ? x + W : x, game = a.definition.game, at = (u, w) => i ? x + 2 + u : x + W - 2 - u - w;   // u from the clock end... the first bar is mirrored
-  text(p.title_ ||= t.root.querySelectorAll('.nt-side h2')[i].textContent, edge, 42, 26, { align: right ? 'right' : 'left', dx: 2, dy: 2 });
+  text(p.title_ ||= [...t.root.querySelectorAll('.nt-side h2')[i].childNodes].filter(c => c.localName !== 'svg' && !String(c.className || '').includes('nt-artsrc')).map(c => c.textContent).join('').trim(), edge, 42, 26, { align: right ? 'right' : 'left', dx: 2, dy: 2 });
   // life bar: frame, dark inside, fill, recoverable white, end marker
   const y = 66, inner = W - 4, len = Math.max(0, Math.min(120, (p.lag || 0) / 256)) / 120 * inner, shade = t.pick[i]?.rival;
   if (t.app.healthbarFrame !== false) { rect(x, y, W, 2, BORDER); rect(x, y + 24, W, 2, BORDER); rect(x, y + 2, 2, 22, BORDER); rect(x + W - 2, y + 2, 2, 22, BORDER); }
@@ -122,6 +122,9 @@ function hud(t) {
   const b = t.root.querySelector('.nt-banner'); if (b && !b.hidden) { const c = b.querySelector('canvas'), low = b.className.includes('nt-banner-low'); if (c) { const w = num(c.style.width, c.width), h = num(c.style.height, c.height); gl.draw(canvasTex(c), 960 - w / 2, low ? 842 - h : 367, w, h, { filter: true }); } else text(b.textContent, 960, low ? 800 : 410, 72, { align: 'center', color: '#fff0bf', font: 'KIArcade', dx: 4, dy: 4, shadow: '#631d22' }); }
   if (m.paused && !t.menu) { rect(240, 0, 1440, 1080, [0, 0, 0, 1], .5); text('PAUSED', 960, 520, 84, { align: 'center', font: 'KIArcade', color: '#fff0bf', dx: 4, dy: 4 }); }
   const al = t.root.querySelector('.nt-alert'); if (al && !al.hidden) text(al.textContent.slice(0, 90), 960, 1000, 26, { align: 'center', color: '#ff9a8a' });
+  // an online room (js/netplay/versus.js): its status line here (as the page's panel it would lay out the page every frame)
+  const np = t.netplay; if (np?.panel && !np.panel.hidden) { const sc = np.scoreLine && !np.scoreLine.hidden ? np.scoreLine.textContent : '', s = (np.status?.textContent || '').slice(0, 90) + (sc ? '   ·   ' + sc : '') + '     Hold − to leave', tt = textTex(s, 22, { dx: 1, dy: 1 });
+    rect(960 - tt.adv / 2 - 16, 1032, tt.adv + 32, 38, [.067, .09, .133, 1], .93); text(s, 960, 1051, 22, { align: 'center', dx: 1, dy: 1 }); }
   gl.flush();
 }
 const draw = P.drawFight; let failed = 0; P.drawFight = function () { draw.call(this); if (failed > 3) return; try { hud(this); } catch (e) { failed++; nx.print('ERROR in hud: ' + e + '\n' + e.stack); } };
