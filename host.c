@@ -16,6 +16,7 @@
 #include "gfx.h"
 #include "audio.h"
 #include "mips.h"
+#include "net.h"
 JSValue js_arc(JSContext *c, JSValueConst t, int n, JSValueConst *v); JSValue js_big_allocs(JSContext *c, JSValueConst t, int n, JSValueConst *v); JSValue js_arc_blocks(JSContext *c, JSValueConst t, int n, JSValueConst *v);
 #include "paint.h"
 #include "stage.h"
@@ -113,6 +114,47 @@ static JSValue js_read(JSContext *c, JSValueConst t, int n, JSValueConst *v) {  
     setvbuf(f, NULL, _IONBF, 0); if (off) fseek(f, off, SEEK_SET);
     uint8_t *b = malloc(len + 1); size_t got = fread(b, 1, len, f); fclose(f);
     JSValue r = JS_NewArrayBufferCopy(c, b, got); free(b); return r;
+}
+// ---- the network (net.c): env.js WebSocket and fetch to other hosts ----
+static void report(JSContext *c, const char *where);
+static uint8_t *bytes_of(JSContext *c, JSValueConst v, size_t *len);
+static JSValue js_ws_open(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // wsOpen(url, protocols) -> id, or -1 (not a ws:// / wss:// URL)
+    const char *u = JS_ToCString(c, v[0]), *p = n > 1 && JS_IsString(v[1]) ? JS_ToCString(c, v[1]) : NULL; int id = u ? net_ws_open(u, p) : -1; if (u) JS_FreeCString(c, u); if (p) JS_FreeCString(c, p); return JS_NewInt32(c, id); }
+static JSValue js_ws_send(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // wsSend(id, string | ArrayBuffer)
+    int32_t id = 0; JS_ToInt32(c, &id, v[0]); if (JS_IsString(v[1])) { size_t l; const char *s = JS_ToCStringLen(c, &l, v[1]); if (s) { net_ws_send(id, s, l, true); JS_FreeCString(c, s); } return JS_UNDEFINED; }
+    size_t l; uint8_t *b = bytes_of(c, v[1], &l); if (b) net_ws_send(id, b, l, false); return JS_UNDEFINED; }
+static JSValue js_ws_close(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // wsClose(id, code, reason)
+    int32_t id = 0, code = 1000; JS_ToInt32(c, &id, v[0]); if (n > 1 && !JS_IsUndefined(v[1])) JS_ToInt32(c, &code, v[1]); const char *r = n > 2 && JS_IsString(v[2]) ? JS_ToCString(c, v[2]) : NULL; net_ws_close(id, code, r ? r : ""); if (r) JS_FreeCString(c, r); return JS_UNDEFINED; }
+static JSValue js_http(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // http(method, url, "Name: value\r\n" headers, body string | bytes | null, timeout ms) -> id, or -1
+    const char *m = JS_ToCString(c, v[0]), *u = JS_ToCString(c, v[1]), *h = n > 2 && JS_IsString(v[2]) ? JS_ToCString(c, v[2]) : NULL; size_t bl = 0; const char *bs = NULL; uint8_t *bb = NULL;
+    if (n > 3 && JS_IsString(v[3])) bs = JS_ToCStringLen(c, &bl, v[3]); else if (n > 3 && JS_IsObject(v[3])) bb = bytes_of(c, v[3], &bl); int32_t to = 0; if (n > 4) JS_ToInt32(c, &to, v[4]);
+    int id = m && u ? net_http(m, u, h, bs ? (const void *)bs : bb, bl, to) : -1; if (bs) JS_FreeCString(c, bs); if (m) JS_FreeCString(c, m); if (u) JS_FreeCString(c, u); if (h) JS_FreeCString(c, h); return JS_NewInt32(c, id); }
+static JSValue js_net_cancel(JSContext *c, JSValueConst t, int n, JSValueConst *v) { int32_t id = 0; JS_ToInt32(c, &id, v[0]); net_cancel(id); return JS_UNDEFINED; }
+static JSValue js_net_poll(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // netPoll(fn): fn(id, kind, code, text | null, ArrayBuffer | null) for each event (net.h NET_*); a text message comes as text
+    int k = 0; for (NetEvent *e = net_take(); e;) { NetEvent *nx_ = e->next; JSValue a[5] = {JS_NewInt32(c, e->id), JS_NewInt32(c, e->kind), JS_NewInt32(c, e->code), e->kind == NET_TEXT ? JS_NewStringLen(c, (const char *)e->data, e->len) : e->text ? JS_NewString(c, e->text) : JS_NULL, e->data && e->kind != NET_TEXT ? JS_NewArrayBufferCopy(c, e->data, e->len) : JS_NULL};
+        JSValue r = JS_Call(c, v[0], JS_UNDEFINED, 5, a); if (JS_IsException(r)) report(c, "netPoll"); JS_FreeValue(c, r); for (int i = 0; i < 5; i++) JS_FreeValue(c, a[i]); net_free(e); e = nx_; k++; }
+    return JS_NewInt32(c, k); }
+static JSValue js_random(JSContext *c, JSValueConst t, int n, JSValueConst *v) { int32_t k = 0; JS_ToInt32(c, &k, v[0]); if (k < 0 || k > 65536) k = 0; uint8_t *b = malloc(k + 1); net_random(b, k); JSValue r = JS_NewArrayBufferCopy(c, b, k); free(b); return r; }   // random(n): n random bytes (crypto)
+// fnv16(text, hash): versus.js fingerprint()'s FNV-1a over a text's UTF-16 code units, from hash (the build check hashes
+// some 5 MB of the game's scripts: a script loop would hold a frame for seconds)
+static JSValue js_fnv16(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
+    uint32_t h = 2166136261u; if (n > 1) { int32_t x; JS_ToInt32(c, &x, v[1]); h = (uint32_t)x; } size_t len; const char *s = JS_ToCStringLen(c, &len, v[0]); if (!s) return JS_EXCEPTION;
+    const uint8_t *p = (const uint8_t *)s, *e = p + len;
+    while (p < e) { uint32_t cp; if (*p < 0x80) cp = *p++; else if ((*p & 0xE0) == 0xC0 && p + 1 < e) { cp = (p[0] & 31) << 6 | (p[1] & 63); p += 2; } else if ((*p & 0xF0) == 0xE0 && p + 2 < e) { cp = (p[0] & 15) << 12 | (p[1] & 63) << 6 | (p[2] & 63); p += 3; } else if ((*p & 0xF8) == 0xF0 && p + 3 < e) { cp = (p[0] & 7) << 18 | (p[1] & 63) << 12 | (p[2] & 63) << 6 | (p[3] & 63); p += 4; } else cp = *p++;
+        if (cp >= 0x10000) { cp -= 0x10000; h = (h ^ (0xD800 | cp >> 10)) * 16777619u; h = (h ^ (0xDC00 | (cp & 0x3FF))) * 16777619u; } else h = (h ^ cp) * 16777619u; }
+    JS_FreeCString(c, s); return JS_NewInt32(c, (int32_t)h); }
+// keyboard(header, text, max): the system's software keyboard (online name, an invite); null when cancelled. On the PC:
+// KI_KBD's text (tests), else null
+static JSValue js_keyboard(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
+#ifdef __SWITCH__
+    const char *h = JS_ToCString(c, v[0]), *s0 = n > 1 && JS_IsString(v[1]) ? JS_ToCString(c, v[1]) : NULL; int32_t max = 300; if (n > 2) JS_ToInt32(c, &max, v[2]); if (max < 1 || max > 500) max = 300;
+    SwkbdConfig k; static char out[2048]; out[0] = 0; bool ok = false;
+    if (R_SUCCEEDED(swkbdCreate(&k, 0))) { swkbdConfigMakePresetDefault(&k); swkbdConfigSetType(&k, SwkbdType_Normal); swkbdConfigSetHeaderText(&k, h ? h : ""); swkbdConfigSetGuideText(&k, h ? h : ""); swkbdConfigSetInitialText(&k, s0 ? s0 : ""); swkbdConfigSetStringLenMax(&k, (u32)max); swkbdConfigSetBlurBackground(&k, true);
+        ok = R_SUCCEEDED(swkbdShow(&k, out, sizeof out)); swkbdClose(&k); }
+    if (h) JS_FreeCString(c, h); if (s0) JS_FreeCString(c, s0); return ok ? JS_NewString(c, out) : JS_NULL;
+#else
+    const char *e = getenv("KI_KBD"); return e ? JS_NewString(c, e) : JS_NULL;
+#endif
 }
 static JSValue js_size(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
     char p[768]; const char *s = JS_ToCString(c, v[0]); int pak; PakFile *k = pak_find(s, &pak); full(p, sizeof p, s); JS_FreeCString(c, s); if (k) return JS_NewInt64(c, k->size);
@@ -936,7 +978,7 @@ static void game(void *arg) {
     JS_NewClassID(rt, &bitmap_id); JS_NewClass(rt, bitmap_id, &bitmap_class); JS_NewClassID(rt, &sound_id); JS_NewClass(rt, sound_id, &sound_class); JS_SetClassProto(c, sound_id, JS_NewObject(c)); JSValue bp = JS_NewObject(c);
     JS_SetPropertyStr(c, bp, "close", JS_NewCFunction(c, js_bitmap_close, "close", 0)); JS_SetPropertyStr(c, bp, "pixels", JS_NewCFunction(c, js_bitmap_pixels, "pixels", 0)); JS_SetClassProto(c, bitmap_id, bp);
     JS_SetPropertyFunctionList(c, gl, gl_functions, sizeof gl_functions / sizeof *gl_functions);
-    static const JSCFunctionListEntry fns[] = {E("read", js_read, 1), E("size", js_size, 1), E("write", js_write, 2), E("text", js_text, 1), E("bytes", js_bytes, 1), E("gunzip", js_gunzip, 1), E("inflate", js_inflate, 4), E("bitmap", js_bitmap, 4), E("decode", js_decode, 2),
+    static const JSCFunctionListEntry fns[] = {E("read", js_read, 1), E("size", js_size, 1), E("wsOpen", js_ws_open, 2), E("wsSend", js_ws_send, 2), E("wsClose", js_ws_close, 3), E("http", js_http, 5), E("netCancel", js_net_cancel, 1), E("netPoll", js_net_poll, 1), E("random", js_random, 1), E("keyboard", js_keyboard, 3), E("fnv16", js_fnv16, 2), E("write", js_write, 2), E("text", js_text, 1), E("bytes", js_bytes, 1), E("gunzip", js_gunzip, 1), E("inflate", js_inflate, 4), E("bitmap", js_bitmap, 4), E("decode", js_decode, 2),
         E("decoded", js_decoded, 1), E("artFrame", js_art_frame, 4), E("pad", js_pad, 0), E("now", js_now, 0), E("print", js_print, 1), E("quit", js_quit, 0), E("run", js_run, 2), E("sourceHash", js_source_hash, 1), E("strokePrefix", js_stroke_prefix, 8), E("qbcTidy", js_qbc_tidy, 0), E("stats", js_stats, 0), E("mem", js_mem, 0), E("memParts", js_mem_parts, 0)
 #ifdef QJS_REFERRERS
         , E("debugPath", js_debug_path, 1), E("debugCounts", js_debug_counts, 0)
@@ -1032,6 +1074,7 @@ int main(int argc, char **argv) {
 #else
     for (int i = 0; i < workers; i++) pthread_join(th[i], NULL);
 #endif
+    net_exit();   // the network's threads too (closed and joined)
     audio_exit(); gfx_exit(); if (logf_) fclose(logf_);
 #ifdef __SWITCH__
     socketExit();
