@@ -373,7 +373,9 @@ static JSValue js_feather(JSContext *c, JSValueConst t, int n, JSValueConst *v) 
     for (int y = 0; y < h; y++) { uint8_t *p = d + (size_t)y * w * 4 + 3; for (int x = 0; x < w; x++, p += 4) *p = (uint8_t)(*p * fx[x] * fy[y] + .5f); } return JS_UNDEFINED; }
 static JSValue js_alpha(JSContext *c, JSValueConst t, int n, JSValueConst *v) { size_t l; uint8_t *d = bytes_of(c, v[0], &l); uint8_t *o = malloc(l / 4 + 1); for (size_t i = 0; i < l / 4; i++) o[i] = d[i * 4 + 3]; JSValue r = JS_NewArrayBufferCopy(c, o, l / 4); free(o); return r; }   // alpha(pixels) -> coverage
 static JSValue js_tone(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // tone(pixels, 12 floats): CSS colour filters, rows of r g b offset, on premultiplied pixels
-    size_t l, k; uint8_t *d = bytes_of(c, v[0], &l); float *m = (float *)bytes_of(c, v[1], &k); if (!d || !m || k < 48) return JS_UNDEFINED; for (size_t i = 0; i + 3 < l; i += 4) { float r = d[i], g = d[i + 1], b = d[i + 2], a = d[i + 3]; if (!a) continue; for (int j = 0; j < 3; j++) { float x = m[j * 4] * r + m[j * 4 + 1] * g + m[j * 4 + 2] * b + m[j * 4 + 3] * a; d[i + j] = x < 0 ? 0 : x > a ? a : x + .5f; } } return JS_UNDEFINED; }
+    size_t l, k; uint8_t *d = bytes_of(c, v[0], &l); float *m = (float *)bytes_of(c, v[1], &k); if (!d || !m || k < 48) return JS_UNDEFINED;
+    // a pixel like the one before it gets the same answer (runs of one colour are most of a page's pictures)
+    uint32_t was = 0, got = 0; for (size_t i = 0; i + 3 < l; i += 4) { uint32_t p; memcpy(&p, d + i, 4); if (p == was) { memcpy(d + i, &got, 4); continue; } was = p; float r = d[i], g = d[i + 1], b = d[i + 2], a = d[i + 3]; if (a) for (int j = 0; j < 3; j++) { float x = m[j * 4] * r + m[j * 4 + 1] * g + m[j * 4 + 2] * b + m[j * 4 + 3] * a; d[i + j] = x < 0 ? 0 : x > a ? a : x + .5f; } memcpy(&got, d + i, 4); } return JS_UNDEFINED; }
 static int H; static JSValue js_texture(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // texture(0 | number, w, h, premultiplied pixels) or texture(0 | number, 0, 0, picture) -> number
     int x = NUM(0), w = NUM(1), h = NUM(2); const uint8_t *p; if (!x) x = gfx_tex_new(); size_t l; if (w) p = bytes_of(c, v[3], &l); else { bool was = unpack_premul; unpack_premul = true; p = source(c, v[3], &w, &h); unpack_premul = was; } if (p && w > 0 && h > 0) { gfx_tex_image(x, w, h, p); gfx_tex_filter(x, true); } return JS_NewInt32(c, x); }
 static JSValue js_quad(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // quad(texture, matrix of 6, x, y, w, h, u0, v0, u1, v1, alpha, blend, clip | null): in 1920 x 1080; blend 0 over, 1 add, 2 screen, 3 multiply
@@ -784,6 +786,7 @@ static void rejected(JSContext *c, JSValueConst p, JSValueConst reason, bool han
 static uint64_t pad_latch; static volatile bool input_run;
 static void input_thread(void *a) { PadState p; padInitializeDefault(&p); while (input_run) { padUpdate(&p); __atomic_fetch_or(&pad_latch, padGetButtons(&p), __ATOMIC_RELAXED); svcSleepThread(4000000); } }
 #endif
+static double lw_js, lw_sleep;   // the loading window's time in timers / decoded pictures, and asleep waiting for them (the stats line)
 static double t_main;   // start-up times: "start: ..." lines
 static double call_t; static int hang_ms;   // KI_HANG=<ms> (PC): stop any one call into the game after that long and say where it was
 // KI_PROF=<file> (PC) or &prof in the options: where the script is, sampled every 4 ms inside calls longer than 60 ms: "<ms into the call>|<stack>"
@@ -844,22 +847,25 @@ static void game(void *arg) {
         gfx_waited = 0; double t = now_ms(); call_t = t; JSValue r = JS_Call(c, frame, g, 0, NULL); if (JS_IsException(r)) report(c, "frame"); JS_FreeValue(c, r); jobs(rt);
         double d = now_ms() - t - gfx_waited; busy += d; if (d > 16.6) over++;
         if (count == 0 && t_main > 0) say("start: first frame's script %.0f ms (from %.0f ms)", now_ms() - t, t - t_main);
-        while (now_ms() - t < 11) {   // loading: hand over pictures as they finish, not once a frame; timers due meanwhile run too
-            LOCK; bool more = todo || done_ || working; UNLOCK; int32_t ran = 0;
+        static double win; if (!win) { const char *q = strstr(query, "&loadwin="); win = q ? atof(q + 9) : 11; if (win < 4 || win > 16) win = 11; }   // &loadwin=N (ms): the window below
+        while (now_ms() - t < win) {   // loading: hand over pictures as they finish, not once a frame; timers due meanwhile run too
+            LOCK; bool more = todo || done_ || working; UNLOCK; int32_t ran = 0; double w0 = now_ms();
             JSValue tr = JS_Call(c, timers, g, 0, NULL); if (JS_IsException(tr)) report(c, "timers"); else JS_ToInt32(c, &ran, tr); JS_FreeValue(c, tr); jobs(rt);
             if (!more && !ran) break; if (!more) continue;
             JSValue g2 = JS_Call(c, pump, g, 0, NULL); if (JS_IsException(g2)) report(c, "pump"); JS_FreeValue(c, g2); jobs(rt);
-            if (ran) continue;
+            lw_js += now_ms() - w0; if (ran) continue; w0 = now_ms();
 #ifdef __SWITCH__
             svcSleepThread(200000);
 #else
             usleep(200);
 #endif
+            lw_sleep += now_ms() - w0;
         } if (d > slow) slow = d;
         gfx_present(); count++; prof_frame++; if (count == 1 && t_main > 0) { say("start: first picture %.0f ms", now_ms() - t_main); t_main = -1; } { static int frames_shown; if (++frames_shown == 240) qbc_tidy(); } { double q = now_ms(); if (q - shown > 25) late++; shown = q; }   // qbc_tidy: once, 4 s in
         static double every; if (!every) { const char *q = strstr(query, "&statms="); every = q ? atof(q + 8) : 5000; if (every < 100) every = 5000; }   // the stats line: every 5 s, or &statms=N
         if (now_ms() - t0 >= every) { char b[300]; gfx_stats(b, sizeof b); JSMemoryUsage m = {0}; static int lines; if (lines++ % 12 == 0) JS_ComputeMemoryUsage(rt, &m);   // walks every object: now and then
             say("[%6.1f] %.1f fps, script %.2f ms (max %.1f, %d over 16.6), %d late, js %.0f MB, bitmaps %.0f MB, %s", now_ms() / 1000, count * 1000 / (now_ms() - t0), busy / count, slow, over, late, m.memory_used_size / 1048576., bitmap_bytes / 1048576., b);
+            if (lw_js + lw_sleep > count) say("  loading window: %.2f ms a frame in timers / pictures, %.2f ms asleep waiting", lw_js / count, lw_sleep / count); lw_js = lw_sleep = 0;
             t0 = now_ms(); count = late = over = 0; busy = slow = 0; shown = t0; }
     }
 #ifdef __SWITCH__

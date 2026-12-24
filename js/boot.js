@@ -117,7 +117,9 @@
     const unpack = (buf) => { if (!buf || buf.byteLength < 12) return null; const u = new DataView(buf), n = u.getUint32(8, true); if (u.getUint32(0, true) !== MAGIC || u.getUint32(4, true) !== keyOf() || n !== 7) return null;
       const out = []; let at = 12 + n * 8; for (let i = 0; i < n; i++) { const w = u.getUint32(12 + i * 8, true), h = u.getUint32(16 + i * 8, true); if (at + w * h * 4 > buf.byteLength) return null; out.push({ w, h, px: new Uint8Array(buf, at, w * h * 4) }); at += w * h * 4; } return out; };
     const paint = (gl, game, portalArt, pieces) => portalArt({ texture: (c) => { pieces?.push({ w: c.width, h: c.height, px: new Uint8Array(c.pixels.buffer, c.pixels.byteOffset, c.pixels.byteLength).slice() }); return gl.texture(c); } }, game);
-    const fromPieces = (gl, game, p) => { const tex = p.map(({ w, h, px }) => { const c = document.createElement('canvas'); c.width = w; c.height = h; c.pixels.set(px); return gl.texture(c); });
+    // the canvas gets a view of the file's bytes (env.js Canvas px_): a Uint8Array set into its Uint8ClampedArray went one value
+    // at a time in QuickJS (40 MB: 1.8 s on the Switch as the ladder came up)
+    const fromPieces = (gl, game, p) => { const tex = p.map(({ w, h, px }) => { const c = document.createElement('canvas'); c.width = w; c.height = h; c.px_ = new Uint8ClampedArray(px.buffer, px.byteOffset, px.byteLength); return gl.texture(c); });
       return { spiral: tex[0], glow: tex[1], shade: tex[2], cracks: tex.slice(3), base: { 1: '#07010a', 2: '#090100' }[game], kept_: true }; };
     globalThis.portalArt_ = (gl, game, portalArt) => {
       if (kept && kept.gl === gl && kept.game === game) return kept.art;
@@ -182,9 +184,10 @@
   (PATCH['js/render/native-stage3d-port.js'] ||= []).push(['return {u8:a=>d.getUint8(offset(a,1)),i8:a=>d.getInt8(offset(a,1)),u16:a=>d.getUint16(offset(a,2),true),i16:a=>d.getInt16(offset(a,2),true),u32:a=>d.getUint32(offset(a,4),true),i32:a=>d.getInt32(offset(a,4),true),',
     'const B_=bytes;return {u8:a=>B_[offset(a,1)],i8:a=>B_[offset(a,1)]<<24>>24,u16:a=>{const o=offset(a,2);return B_[o]|B_[o+1]<<8;},i16:a=>{const o=offset(a,2);return (B_[o]|B_[o+1]<<8)<<16>>16;},u32:a=>{const o=offset(a,4);return (B_[o]|B_[o+1]<<8|B_[o+2]<<16|B_[o+3]<<24)>>>0;},i32:a=>{const o=offset(a,4);return B_[o]|B_[o+1]<<8|B_[o+2]<<16|B_[o+3]<<24;},copy16:(a,out)=>{if(!out.length)return;const o=offset(a,out.length*2);for(let i=0;i<out.length;i++)out[i]=B_[o+2*i]|B_[o+2*i+1]<<8;},'],
     ['for(let i=0;i<pixels.length;i++)pixels[i]=r.u16(start+i*2);', 'if(r.copy16)r.copy16(start,pixels);else for(let i=0;i<pixels.length;i++)pixels[i]=r.u16(start+i*2);']);
+  globalThis.texSlice_ = +(/[?&]texslice=(\d+)/.exec(nx.query)?.[1] || 8);
   // the texture preload's six loaders: createImageBitmap resolves at once here, so without a pause they ran through every
-  // frame of both fighters in one go (a second on the Switch)
-  (PATCH['js/render/textures.js'] ||= []).push(['for(;;){const n=index++;if(n>=entries.length)break;', 'for(;;){if(nx.now()>(globalThis.tdl_||0)){await new Promise(r=>setTimeout(r,0));globalThis.tdl_=nx.now()+8;}const n=index++;if(n>=entries.length)break;']);
+  // frame of both fighters in one go (a second on the Switch); &texslice=N: the slice (ms)
+  (PATCH['js/render/textures.js'] ||= []).push(['for(;;){const n=index++;if(n>=entries.length)break;', 'for(;;){if(nx.now()>(globalThis.tdl_||0)){await new Promise(r=>setTimeout(r,0));globalThis.tdl_=nx.now()+texSlice_;}const n=index++;if(n>=entries.length)break;']);
   // the 3D stages' sky (up to 768,000 values) copied at once from RAM rather than one bounds-checked read each (both widths)
   (PATCH['js/render/native-stage3d-port.js'] ||= []).push([' for(let i=0;i<sky.length;i++)sky[i]=r.u16(skyAddress+i*2);', ' {const B_=input.ram2||input,o_=(skyAddress>>>0)-0x88000000;if(!input.readers&&B_ instanceof Uint8Array&&o_>=0&&o_+sky.length*2<=B_.length&&!((B_.byteOffset+o_)&1))sky.set(new Uint16Array(B_.buffer,B_.byteOffset+o_,sky.length));else for(let i=0;i<sky.length;i++)sky[i]=r.u16(skyAddress+i*2);}']);
   // KI1's bridges in widescreen: their wide wall picture in C (stage.h canyon_wide)
@@ -231,6 +234,18 @@
   // runs. ?nobreakcache: made every fight.
   (PATCH['js/render/native-announcer-ki1.js'] ||= []).push(['  try{for(let side=0;side<2;side++){', "  try{const bk_=/nobreakcache/.test(nx.query)?null:this.game+':'+nx.hash(this.m.ram,this.m.ram2),bc_=globalThis.breakerCache_||=new Map();if(bk_&&bc_.has(bk_))this.breakerFrames=bc_.get(bk_);else{for(let side=0;side<2;side++){"],
     ['  }this.breakerFrames=frames;', '  }this.breakerFrames=frames;if(bk_)bc_.set(bk_,frames);}']);
+  // The pause menu's first opening in a session took ~100 ms on the Switch (its styles and pictures made from cold). Now, as
+  // a match starts (playMatch, after loading, the VS screen's last picture still showing), it is built once, laid out and its pictures
+  // made with nothing drawn (paint.js pageDry_), then closed: the match, its music and the menu's page stay as they were.
+  // The camera-stick icon the fight's first frame adds comes first: the page's style cache keys count a box's siblings.
+  // ?nopausewarm: as the game.
+  if (!/nopausewarm/.test(nx.query)) {
+    globalThis.warmPause_ = (s) => { if (!s.world || s.netplay || s.replay || s.menu || !s.pauseMenu) return; const t = nx.now(), keep = [s.pausePage, s.lastPausePage, s.recordChoice];
+      try { s.stepCameraStick?.(); s.pauseMenu(); const el = s.menu?.el; if (el) { globalThis.pageDry_ = true; try { pagePaint_([el]); } finally { globalThis.pageDry_ = false; } } } catch (e) { nx.print('pause warm-up: ' + e.message); }
+      finally { s.menu?.close(); s.menu = null; [s.pausePage, s.lastPausePage, s.recordChoice] = keep; }
+      if (/loadlog/.test(nx.query)) nx.print('pause menu warmed in ' + (nx.now() - t).toFixed(0) + ' ms'); };
+    (PATCH['js/game/native-test.js'] ||= []).push(['this.panels.forEach(p=>{p.input.parentElement.hidden=true;p.run.hidden=true;p.reset.hidden=true;});\n  this.syncPause();this.updateHUD();', 'this.panels.forEach(p=>{p.input.parentElement.hidden=true;p.run.hidden=true;p.reset.hidden=true;});\n  this.syncPause();this.updateHUD();globalThis.warmPause_?.(this);']);
+  }
   if (!/gcold/.test(nx.query)) (PATCH['js/game/native-test.js'] ||= []).push(['this.vsLogo?.stop();this.applyBlitz();this.vsLoading.remove();', 'this.vsLogo?.stop();this.applyBlitz();globalThis.gcNow_?.();this.vsLoading.remove();']);
   if (!/vswait/.test(nx.query)) (PATCH['js/game/native-test.js'] ||= []).push(['   await this.vsDone;if(this.disposed)return;', '   if(this.disposed)return;'], ['  if(this.vsDone)await this.vsDone;', '']);
   // (Switch port) decoded sound is kept by two caches that never let go: the menu music (main.js custom, ~20 MB a track as
@@ -286,6 +301,34 @@ if (/debug|loadlog/.test(nx.query)) { let t0 = 0, last = '', lt = 0, worst = 0, 
   nx.print('stages: ' + KINativeStageCatalog.map(d => d.id + (d.stage3d ? '(3d)' : d.video ? '(video)' : d.motion ? '(motion)' : d.sky ? '(sky)' : '')).join(' '));
   app.sfxStop(); app.mode = 'versus'; app.versusEngine = 'ultimate'; app.nativeTesting = true;
   const pick = [{ char: find(a), cpu: q.has('cpu1') }, { char: find(b), cpu: !q.has('p2') }]; if (a === b) pick[1].color = 1; pick.nativeStage = q.get('on') || 'ki1:0'; app.onPicked(pick);
+})();
+// Warm-ups for a session's first fight (decoded only, as the character select's fighter-warm.js does; the fight's own
+// preload then pins and uploads them):
+// - the hit sparks, blood, hit effects and KI2 particles every native fight preloads for both games (~2000 pictures, a
+//   third of a first fight's), once, 1.5 s into the first main menu, character select or ladder (?nofxwarm). The list
+//   follows native-test.js's own effect section, without the palettes only some fighters use (those load with the fight);
+// - the Ultimate ladder's next opponent while the ladder shows it (?nooppwarm); the character select warms the player.
+// A session's first ladder fight on the Switch (vs Cinder): 5.1-5.6 s -> 3.6-3.7 s, about the 3.4 s of the VS clips.
+(() => {
+  const q = nx.query, fx = !/nofxwarm/.test(q), opp = !/nooppwarm/.test(q); if (!fx && !opp) return;
+  let fxStarted = false, fxLease = null, fightSeen = false, menuAt = 0, oppKey = null;
+  async function fxAssets() { const list = [], json = async (u) => { const r = await fetch(u); if (!r.ok) throw Error(u + ' ' + r.status); return r.json(); };
+    for (const game of [1, 2]) { const dir = game === 1 ? 'kinst' : 'kinst2', records = game === 1 ? 0x8803422A : 0x880308CA, children = game === 1 ? 0x8805E310 : 0x8805E410;
+      const im = await KINativeFighterData.program(game), meta = await json('arcade/art/' + dir + '/effects/meta.json'), anims = new Set();
+      for (let id = 1; id < 40; id++) { const child = im.u8(records + id * 10 + 4); anims.add(im.u8(children + child * 8 + 4)); }
+      if (game === 1) { anims.add(200); anims.add(62); anims.add(1); } else { anims.add(12); anims.add(31); }
+      for (const pal of game === 1 ? [68, 69, 71, 72] : [7, 67, 68, 69, 72, 76]) for (const a of anims) for (const g of meta[pal]?.[a] || []) if (g.asset) list.push(g.asset);
+      for (const frames of Object.values(await json('assets/native-hit-effects/ki' + game + '/meta.json'))) for (const g of frames) if (g.asset) list.push(g.asset); }
+    for (const frames of Object.values(await json('arcade/art/native-additive/ki2/particles/meta.json'))) for (const g of frames) if (g.asset) list.push(g.asset);
+    return list; }
+  const warmFx = async (app) => { try { const t = nx.now(), list = await fxAssets(); const lease = await app.tex.preload(list, { concurrency: 2, upload: false }); if (fightSeen) lease.release(); else fxLease = lease; nx.print('warm-up: ' + list.length + ' fight effect pictures in ' + ((nx.now() - t) / 1000).toFixed(1) + ' s'); } catch (e) { nx.print('warm-up: fight effects failed: ' + e.message); } };
+  // a fight's own preload (it uploads) has them now: let go, as fighter-warm.js's releaseAll (menus' own preloads keep them)
+  const P = KITextures.prototype, pre = P.preload; P.preload = async function (assets, opt = {}) { const fight = typeof KINativeTest !== 'undefined' && globalThis.__app?.screen instanceof KINativeTest, r = await pre.call(this, assets, opt); if (fight && opt.upload !== false) { fightSeen = true; fxLease?.release(); fxLease = null; } return r; };
+  setInterval(() => { const app = globalThis.__app, sc = app?.screen; if (!app?.tex) return;
+    const menu = (typeof KIMainMenu !== 'undefined' && sc instanceof KIMainMenu) || (typeof KISelect !== 'undefined' && sc instanceof KISelect) || (typeof KIUltimateLadderScreen !== 'undefined' && sc instanceof KIUltimateLadderScreen);
+    if (fx && !fxStarted && menu) { if (!menuAt) menuAt = nx.now(); else if (nx.now() - menuAt > 1500 && globalThis.KINativeFighterData) { fxStarted = true; warmFx(app); } } else menuAt = 0;
+    if (opp && globalThis.KIFighterWarm && typeof KIUltimateLadderScreen !== 'undefined' && sc instanceof KIUltimateLadderScreen && sc.view !== 'results' && app.nativeTesting) { const c = app.ladderRun?.current, ch = c && KIRoster.cast.find((x) => x.id === c.id), key = ch && c.id + ':' + (c.color | 0); if (key && key !== oppKey) { oppKey = key; const t = nx.now(); KIFighterWarm.warm(app, 1, ch, c.color | 0); KIFighterWarm.settled().then(() => nx.print('warm-up: ladder opponent ' + c.id + ' in ' + ((nx.now() - t) / 1000).toFixed(1) + ' s')); } }
+    else if (!(typeof KINativeTest !== 'undefined' && sc instanceof KINativeTest)) oppKey = null; }, 250);
 })();
 // ?debug: the fight screen's state every 5 s
 if (/debug/.test(nx.query)) setInterval(() => { const s = __app.screen, w = s?.world; nx.print('STATE ' + JSON.stringify({ screen: s?.constructor?.name, text: s?.root?.querySelector('.nt-alert')?.textContent?.slice(0, 90), vs: s?.vsLoading?.textContent?.slice(-60), error: s?.loadError && String(s.loadError), complete: s?.loadingComplete, phase: w?.match?.phase, t: w?.t, hp: w?.actors?.slice(0, 2).map(a => a.read(0x54, 2)), worldErrors: w?.errors, stage: s?.stageId })); }, 5000);

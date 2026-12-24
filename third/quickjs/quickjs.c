@@ -60493,7 +60493,12 @@ static JSValue js_typed_array_set_internal(JSContext *ctx,
             goto range_error;
 
         /* copying between typed objects */
-        if (src_p->class_id == p->class_id) {
+        /* (KI port) also between views whose values keep their bits: Uint8 and Uint8Clamped (0..255 either way), and the
+           signed / unsigned 16- and 32-bit pairs (the conversions are modular); else one value at a time (40 MB: 1.8 s) */
+#define KI_SAME_BITS(a, b) ((a) == (b) || ((a) == JS_CLASS_UINT8_ARRAY && (b) == JS_CLASS_UINT8C_ARRAY) || ((a) == JS_CLASS_UINT8C_ARRAY && (b) == JS_CLASS_UINT8_ARRAY) \
+        || ((a) == JS_CLASS_INT16_ARRAY && (b) == JS_CLASS_UINT16_ARRAY) || ((a) == JS_CLASS_UINT16_ARRAY && (b) == JS_CLASS_INT16_ARRAY) \
+        || ((a) == JS_CLASS_INT32_ARRAY && (b) == JS_CLASS_UINT32_ARRAY) || ((a) == JS_CLASS_UINT32_ARRAY && (b) == JS_CLASS_INT32_ARRAY))
+        if (KI_SAME_BITS(src_p->class_id, p->class_id)) {
             /* same type, use memmove */
             memmove(dest_abuf->data + dest_ta->offset + (offset << shift),
                     src_abuf->data + src_ta->offset, src_len << shift);
