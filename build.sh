@@ -9,10 +9,12 @@ mkdir -p out/nx out/romfs
 # the arcade programs in C (arcgen.js, from this machine's data build: a personal build)
 K=../../pc/ki-ultimate; for g in ki1 ki2; do [ out/arc_$g.c -nt arcgen.js ] && [ out/arc_$g.c -nt $K/js/engine/gen/$g.js ] && [ out/arc_$g.c -nt $K/js/engine/gen/ai-$g.js ] || node arcgen.js $g $K out/arc_$g.c
   [ out/nx/arc_$g.o -nt out/arc_$g.c ] && [ out/nx/arc_$g.o -nt arc.h ] || $B/aarch64-none-elf-gcc $A -O2 -w -fno-strict-aliasing -D__SWITCH__ -I. -c out/arc_$g.c -o out/nx/arc_$g.o & done; wait
-for f in host.c audio.c mips.c arc.c net.c gfx_deko.c third/quickjs/quickjs.c third/quickjs/dtoa.c third/quickjs/libregexp.c third/quickjs/libunicode.c; do o=out/nx/$(basename $f .c).o
-  [ $o -nt $f ] && [ $o -nt gfx.h ] && [ $o -nt audio.h ] && [ $o -nt mips.h ] && [ $o -nt arc.h ] && [ $o -nt paint.h ] && [ $o -nt stage.h ] && [ $o -nt net.h ] || $B/aarch64-none-elf-gcc $A -O3 -ffp-contract=off -w -Werror=implicit-function-declaration -Werror=incompatible-pointer-types -ffunction-sections -D__SWITCH__ -D_GNU_SOURCE -DQUICKJS_NG_BUILD -Ithird/quickjs -I. -I$DEVKITPRO/libnx/include -I$DEVKITPRO/portlibs/switch/include -c $f -o $o; done
-$B/aarch64-none-elf-gcc -specs=$DEVKITPRO/libnx/switch.specs $A -Wl,--gc-sections out/nx/*.o -L$DEVKITPRO/libnx/lib -L$DEVKITPRO/portlibs/switch/lib -ldeko3d${DK_DEBUG:+d} -lz -lnx -lm -o out/ki-port.elf
-nacptool --create "KI Ultimate (test)" "ki-ultimate port" "0.1" out/ki-port.nacp
+for f in host.c audio.c mips.c arc.c net.c crypto.c gfx_deko.c third/quickjs/quickjs.c third/quickjs/dtoa.c third/quickjs/libregexp.c third/quickjs/libunicode.c; do o=out/nx/$(basename $f .c).o
+  [ $o -nt $f ] && [ $o -nt gfx.h ] && [ $o -nt audio.h ] && [ $o -nt mips.h ] && [ $o -nt arc.h ] && [ $o -nt paint.h ] && [ $o -nt stage.h ] && [ $o -nt net.h ] && [ $o -nt crypto.h ] || $B/aarch64-none-elf-gcc $A -O3 -ffp-contract=off -w -Werror=implicit-function-declaration -Werror=incompatible-pointer-types -ffunction-sections -D__SWITCH__ -D_GNU_SOURCE -DQUICKJS_NG_BUILD -Ithird/quickjs -I. -I$DEVKITPRO/libnx/include -I$DEVKITPRO/portlibs/switch/include -c $f -o $o; done
+$B/aarch64-none-elf-gcc -specs=$DEVKITPRO/libnx/switch.specs $A -Wl,--gc-sections out/nx/*.o -L$DEVKITPRO/libnx/lib -L$DEVKITPRO/portlibs/switch/lib -ldeko3d${DK_DEBUG:+d} -lmbedcrypto -lz -lnx -lm -o out/ki-port.elf
+# the homebrew menu: KI Ultimate NX by Thorhax, version = the game release it runs (its version.json)
+VER=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' $K/version.json | head -1); [ -n "$VER" ] || { echo "no version in $K/version.json"; exit 1; }
+nacptool --create "KI Ultimate NX" "Thorhax" "$VER" out/ki-port.nacp
 # the icon: the title screen's finished logo (256x256), made locally from a render of the game (not in git: game art)
 ICON=; [ -f art/icon.jpg ] && ICON=--icon=art/icon.jpg
 elf2nro out/ki-port.elf out/ki-port.nro $ICON --nacp=out/ki-port.nacp --romfsdir=out/romfs; ls -l out/ki-port.nro

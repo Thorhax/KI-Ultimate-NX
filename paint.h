@@ -6,11 +6,17 @@
 #include <string.h>
 typedef struct { float x, y, w, h, r[4], blur; } Shape;   // r: corner radii from top left clockwise; blur: CSS blur radius
 // min(max(x, y), 0) + hypot(max(x, 0), max(y, 0)) without the square root where one side is <= 0 (hypot(0, y) is |y| exactly)
-static inline float round_dist(float x, float y) { if (x <= 0) return y <= 0 ? fmaxf(x, y) + 0.f : 0.f + y; if (y <= 0) return 0.f + x; return 0.f + hypotf(x, y); }
+static inline float round_dist(float x, float y) { if (x <= 0) return y <= 0 ? fmaxf(x, y) + 0.f : 0.f + y; if (y <= 0) return 0.f + x; return 0.f + sqrtf(x * x + y * y); }   // distances of a picture (under 1e4): no overflow for hypotf to guard against
+// a blurred edge: H(x) = (1 - erf(x)) / 2, from a table (the pictures are 8 bit: its error, under 1e-6, never shows), 1 below -4, 0 above 4.
+// .5 (erf(u) + erf(v)) = 1 - H(u) - H(v). It was a third of a blurred shape's time as erff.
+#define HN 4096
+static float H_tab[HN + 2]; static void __attribute__((constructor)) H_init(void) { for (int i = 0; i <= HN + 1; i++) H_tab[i] = .5f * (1 - erff(-4 + i * (8.f / HN))); }
+static inline float Hf(float x) { if (x <= -4) return 1; if (x >= 4) return 0; float f = (x + 4) * (HN / 8.f); int i = (int)f; f -= i; return H_tab[i] + (H_tab[i + 1] - H_tab[i]) * f; }
+static inline float mn(float a, float b) { return a < b ? a : b; }
 static float shape_cover(const Shape *s, float px, float py) {   // 0..1 at a pixel's middle
     if (s->w <= 0 || s->h <= 0) return 0; float cx = s->x + s->w / 2, cy = s->y + s->h / 2, dx = px - cx, dy = py - cy, r = dx < 0 ? (dy < 0 ? s->r[0] : s->r[3]) : (dy < 0 ? s->r[1] : s->r[2]);
-    if (s->blur > .5f) { float sg = s->blur / 2, k = .70711f / sg; if (r < 1) { float a = .5f * (erff((px - s->x) * k) + erff((s->x + s->w - px) * k)), b = .5f * (erff((py - s->y) * k) + erff((s->y + s->h - py) * k)); return a * b; }   // square corners: exact
-        float R = fminf(fminf(s->w, s->h) / 2, r + sg), X = fabsf(dx) - s->w / 2 + R, Y = fabsf(dy) - s->h / 2 + R, D = round_dist(X, Y) - R; return .5f * (1 - erff(D * k)); }
+    if (s->blur > .5f) { float sg = s->blur / 2, k = .70711f / sg; if (r < 1) { float a = 1 - Hf((px - s->x) * k) - Hf((s->x + s->w - px) * k), b = 1 - Hf((py - s->y) * k) - Hf((s->y + s->h - py) * k); return a * b; }   // square corners: exact
+        float R = mn(mn(s->w, s->h) / 2, r + sg), X = fabsf(dx) - s->w / 2 + R, Y = fabsf(dy) - s->h / 2 + R, D = round_dist(X, Y) - R; return Hf(D * k); }
     float qx = fabsf(dx) - s->w / 2 + r, qy = fabsf(dy) - s->h / 2 + r, d = round_dist(qx, qy) - r, c = .5f - d; return c < 0 ? 0 : c > 1 ? 1 : c; }
 // shape_cover where the answer is certain: a sharp shape (no blur) covers 1 a pixel or more inside its straight edges and
 // clear of its largest corner, 0 a pixel or more outside its box (the formula gives exactly those there); else the formula
@@ -27,9 +33,17 @@ static inline void full_span(const Shape *s, float Y, int W, int *a, int *b) {
     L -= .01f; if (L < 0) return; float cx = s->x + hw; int lo = (int)ceilf(cx - L - .5f), hi = (int)floorf(cx + L - .5f); *a = lo < 0 ? 0 : lo; *b = hi > W - 1 ? W - 1 : hi; }
 // full_span, and with it [*oa, *ob]: the pixels where cover() may be more than 0 (0 for certain outside it). Each corner
 // counts with its own radius, so a circle's middle is sure too (full_span, by the largest corner, finds none in one); a
-// pixel of margin round both edges (a half is enough), so float rounding never decides. Blurred: no sure span, every pixel
+// pixel of margin round both edges (a half is enough), so float rounding never decides. Blurred: blur_span's sure span, every other pixel
+// Blurred: where the shape covers more than 1 - 2e-7 (3.5 sigma inside its edge, D * k <= -3.5 in shape_cover) counts as sure;
+// the rest of the row may be covered (the painter's box, its blur margin, bounds it)
+static inline void blur_span(const Shape *s, float Y, int W, int *a, int *b) {
+    *a = 1; *b = 0; if (s->w <= 0 || s->h <= 0) return; float sg = s->blur / 2, e = 3.5f / (.70711f / sg) + 1, hw = s->w / 2, hh = s->h / 2, cx = s->x + hw, dy = Y - (s->y + hh), ay = fabsf(dy); if (ay > hh - e) return;
+    float L[2]; for (int side = 0; side < 2; side++) { float r = side ? (dy < 0 ? s->r[1] : s->r[2]) : (dy < 0 ? s->r[0] : s->r[3]); if (r < 1) { L[side] = hw - e; continue; }   // square corners: the box e in
+        float R = mn(mn(s->w, s->h) / 2, r + sg), q = ay - hh + R, c = R - e;   // D <= -e: round_dist(X, q) <= R - e, X = |dx| - hw + R
+        if (c < 0) L[side] = hw - e; else if (q <= 0) L[side] = hw - R + c; else L[side] = q > c ? -1 : hw - R + sqrtf(c * c - q * q); }
+    if (L[0] < 0 || L[1] < 0) return; int lo = (int)ceilf(cx - L[0] - .5f), hi = (int)floorf(cx + L[1] - .5f); *a = lo < 0 ? 0 : lo; *b = hi > W - 1 ? W - 1 : hi; }
 static inline void row_spans(const Shape *s, float Y, int W, int *a, int *b, int *oa, int *ob) {
-    *a = 1; *b = 0; *oa = 0; *ob = W - 1; if (s->blur > .5f) return; if (s->w <= 0 || s->h <= 0) { *oa = 1; *ob = 0; return; }
+    *a = 1; *b = 0; *oa = 0; *ob = W - 1; if (s->blur > .5f) { blur_span(s, Y, W, a, b); return; } if (s->w <= 0 || s->h <= 0) { *oa = 1; *ob = 0; return; }
     float hw = s->w / 2, hh = s->h / 2, cx = s->x + hw, dy = Y - (s->y + hh), ay = fabsf(dy), rl = dy < 0 ? s->r[0] : s->r[3], rr = dy < 0 ? s->r[1] : s->r[2];
     if (rl < 0 || rr < 0) { full_span(s, Y, W, a, b); return; } if (ay >= hh + 1) { *oa = 1; *ob = 0; return; }
     float ql = ay - hh + rl, qr = ay - hh + rr, ol = ql <= 0 ? hw + 1 : hw - rl + sqrtf(fmaxf(0, (rl + 1) * (rl + 1) - ql * ql)), or_ = qr <= 0 ? hw + 1 : hw - rr + sqrtf(fmaxf(0, (rr + 1) * (rr + 1) - qr * qr));

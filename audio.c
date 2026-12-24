@@ -9,6 +9,16 @@
 #include "audio.h"
 #define STB_VORBIS_HEADER_ONLY
 #include "third/stb_vorbis.c"
+#define DR_WAV_IMPLEMENTATION
+#define DR_WAV_NO_STDIO
+#include "third/dr_wav.h"
+#define DR_FLAC_IMPLEMENTATION
+#define DR_FLAC_NO_STDIO
+#define DR_FLAC_NO_OGG
+#include "third/dr_flac.h"
+#define DR_MP3_IMPLEMENTATION
+#define DR_MP3_NO_STDIO
+#include "third/dr_mp3.h"
 enum { VOICES = 96, RATE = 48000, CHUNK = 512 };
 typedef struct { Sound *s; int id; bool on, loop; double pos, step, from, to; int64_t start; float l, r, tl, tr; } Voice;
 static Voice v[VOICES]; static int next_id = 1; static int64_t clock_; static int ended[512], ended_n; static volatile bool run;
@@ -27,12 +37,24 @@ static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER; static pthread_t th; stati
 
 // ---- sounds ----
 static unsigned le16(const uint8_t *p) { return p[0] | p[1] << 8; } static unsigned le32(const uint8_t *p) { return le16(p) | le16(p + 2) << 16; }
-bool sound_decode(Sound *s, const uint8_t *b, size_t n) {   // WAV (8/16 bit PCM) or Ogg Vorbis
+// the player's own files (custom music, UI sounds, voice banks): MP3, FLAC, and WAVs other than 8/16-bit PCM (dr_libs,
+// public domain / MIT-0), to 16-bit; more than two channels are mixed down to stereo
+static bool decoded(Sound *s, int16_t *o, uint64_t frames, unsigned ch, unsigned rate) {
+    if (!o || !frames || !ch || frames > 0x7fffffff / 8) { free(o); return false; }
+    if (ch > 2) { for (uint64_t i = 0; i < frames; i++) { int l = 0, r = 0; for (unsigned c = 0; c < ch; c++) { if (c & 1) r += o[i * ch + c]; else l += o[i * ch + c]; }
+            unsigned h = (ch + 1) / 2; l /= (int)h; r /= (int)(ch / 2); o[2 * i] = (int16_t)l; o[2 * i + 1] = (int16_t)r; } ch = 2; }
+    s->pcm = o; s->len = (int)frames; s->ch = (int)ch; s->rate = (int)rate; return true; }
+static bool decode_other(Sound *s, const uint8_t *b, size_t n) {
+    if (n > 12 && !memcmp(b, "RIFF", 4)) { drwav_uint64 f; unsigned ch, rate; drwav_int16 *o = drwav_open_memory_and_read_pcm_frames_s16(b, n, &ch, &rate, &f, NULL); return decoded(s, o, f, ch, rate); }
+    if (n > 4 && !memcmp(b, "fLaC", 4)) { drflac_uint64 f; unsigned ch, rate; drflac_int16 *o = drflac_open_memory_and_read_pcm_frames_s16(b, n, &ch, &rate, &f, NULL); return decoded(s, o, f, ch, rate); }
+    if (n > 4 && (!memcmp(b, "ID3", 3) || (b[0] == 0xff && (b[1] & 0xe0) == 0xe0))) { drmp3_config c; drmp3_uint64 f; drmp3_int16 *o = drmp3_open_memory_and_read_pcm_frames_s16(b, n, &c, &f, NULL); return decoded(s, o, f, c.channels, c.sampleRate); }
+    return false; }
+bool sound_decode(Sound *s, const uint8_t *b, size_t n) {   // WAV (8/16 bit PCM) or Ogg Vorbis; the rest in decode_other
     if (n > 44 && !memcmp(b, "RIFF", 4)) { int bits = 16; for (size_t p = 12; p + 8 <= n;) { size_t len = le32(b + p + 4); const uint8_t *d = b + p + 8; if (len > n - p - 8) len = n - p - 8;
             if (!memcmp(b + p, "fmt ", 4)) { s->ch = le16(d + 2); s->rate = le32(d + 4); bits = le16(d + 14); }
-            else if (!memcmp(b + p, "data", 4)) { if (!s->ch || (bits != 16 && bits != 8)) return false; s->len = (int)(len / (s->ch * bits / 8)); int k = s->len * s->ch; int16_t *o = malloc(2L * k + 2); if (bits == 16) memcpy(o, d, 2L * k); else for (int i = 0; i < k; i++) o[i] = (d[i] - 128) << 8; s->pcm = o; return true; }
-            p += 8 + len + (len & 1); } return false; }
-    short *o = NULL; int k = stb_vorbis_decode_memory(b, (int)n, &s->ch, &s->rate, &o); if (k <= 0) return false; s->len = k; s->pcm = o; return true; }
+            else if (!memcmp(b + p, "data", 4)) { if (!s->ch || (bits != 16 && bits != 8)) return decode_other(s, b, n); s->len = (int)(len / (s->ch * bits / 8)); int k = s->len * s->ch; int16_t *o = malloc(2L * k + 2); if (bits == 16) memcpy(o, d, 2L * k); else for (int i = 0; i < k; i++) o[i] = (d[i] - 128) << 8; s->pcm = o; return true; }
+            p += 8 + len + (len & 1); } return decode_other(s, b, n); }
+    short *o = NULL; int k = stb_vorbis_decode_memory(b, (int)n, &s->ch, &s->rate, &o); if (k <= 0) { free(o); return decode_other(s, b, n); } s->len = k; s->pcm = o; return true; }
 void sound_pitch(Sound *o, const Sound *s, double ratio) {   // dcs.js DCS.pitched: same length, other pitch (40 ms Hann grains, lined up)
     int sr = s->rate, N = lrint(sr * .04), H, T = lrint(sr * .008), len = s->len, ch = s->ch; if (N < 64) N = 64; H = N >> 1; float *w = malloc(N * sizeof *w), *y = calloc((size_t)len * ch + 1, sizeof *y); for (int k = 0; k < N; k++) w[k] = .5f - .5f * cosf(2 * (float)M_PI * k / N);
     #define AT(c, p) ({ double p_ = (p); int i_ = (int)p_; float f_ = p_ - i_; p_ >= 0 && i_ + 1 < len ? s->pcm[i_ * ch + (c)] * (1 - f_) + s->pcm[(i_ + 1) * ch + (c)] * f_ : 0.f; })

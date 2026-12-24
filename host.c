@@ -18,6 +18,7 @@
 #include "audio.h"
 #include "mips.h"
 #include "net.h"
+#include "crypto.h"
 JSValue js_arc(JSContext *c, JSValueConst t, int n, JSValueConst *v); JSValue js_big_allocs(JSContext *c, JSValueConst t, int n, JSValueConst *v); JSValue js_arc_blocks(JSContext *c, JSValueConst t, int n, JSValueConst *v);
 #include "paint.h"
 #include "stage.h"
@@ -144,19 +145,29 @@ static JSValue js_fnv16(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
     while (p < e) { uint32_t cp; if (*p < 0x80) cp = *p++; else if ((*p & 0xE0) == 0xC0 && p + 1 < e) { cp = (p[0] & 31) << 6 | (p[1] & 63); p += 2; } else if ((*p & 0xF0) == 0xE0 && p + 2 < e) { cp = (p[0] & 15) << 12 | (p[1] & 63) << 6 | (p[2] & 63); p += 3; } else if ((*p & 0xF8) == 0xF0 && p + 3 < e) { cp = (p[0] & 7) << 18 | (p[1] & 63) << 12 | (p[2] & 63) << 6 | (p[3] & 63); p += 4; } else cp = *p++;
         if (cp >= 0x10000) { cp -= 0x10000; h = (h ^ (0xD800 | cp >> 10)) * 16777619u; h = (h ^ (0xDC00 | (cp & 0x3FF))) * 16777619u; } else h = (h ^ cp) * 16777619u; }
     JS_FreeCString(c, s); return JS_NewInt32(c, (int32_t)h); }
+// WebCrypto's ECDSA P-256 / SHA-256 for env.js (crypto.c): sha256(bytes), ecGenerate() -> private 32 || public 65,
+// ecSign(private, bytes) -> r || s, ecVerify(public, bytes, signature), ecPublic(private) -> public; null when it fails
+static JSValue js_sha256(JSContext *c, JSValueConst t, int n, JSValueConst *v) { size_t len; const uint8_t *p = bytes_of(c, v[0], &len); if (!p && len) return JS_EXCEPTION; uint8_t h[32]; kc_sha256(p ? p : (const uint8_t *)"", len, h); return JS_NewArrayBufferCopy(c, h, 32); }
+static JSValue js_ec_generate(JSContext *c, JSValueConst t, int n, JSValueConst *v) { uint8_t k[97]; return kc_ec_generate(k, k + 32) ? JS_NewArrayBufferCopy(c, k, 97) : JS_NULL; }
+static JSValue js_ec_sign(JSContext *c, JSValueConst t, int n, JSValueConst *v) { size_t kl, len; const uint8_t *k = bytes_of(c, v[0], &kl), *p = bytes_of(c, v[1], &len); uint8_t sig[64];
+    if (!k || kl != 32) return JS_ThrowTypeError(c, "ecSign: a 32-byte private key"); return kc_ec_sign(k, p ? p : (const uint8_t *)"", len, sig) ? JS_NewArrayBufferCopy(c, sig, 64) : JS_NULL; }
+static JSValue js_ec_verify(JSContext *c, JSValueConst t, int n, JSValueConst *v) { size_t kl, len, sl; const uint8_t *k = bytes_of(c, v[0], &kl), *p = bytes_of(c, v[1], &len), *s = bytes_of(c, v[2], &sl);
+    return JS_NewBool(c, k && kl == 65 && s && sl == 64 && kc_ec_verify(k, p ? p : (const uint8_t *)"", len, s)); }
+static JSValue js_ec_public(JSContext *c, JSValueConst t, int n, JSValueConst *v) { size_t kl; const uint8_t *k = bytes_of(c, v[0], &kl); uint8_t pub[65]; return k && kl == 32 && kc_ec_public(k, pub) ? JS_NewArrayBufferCopy(c, pub, 65) : JS_NULL; }
 // fnvBytes(bytes, hash): the same FNV-1a over an array's bytes (rollback.js digest(): the world's state, twice a frame online)
 static JSValue js_fnv_bytes(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
     uint32_t h = 2166136261u; if (n > 1) { int32_t x; JS_ToInt32(c, &x, v[1]); h = (uint32_t)x; } size_t len; const uint8_t *p = bytes_of(c, v[0], &len); if (!p && len) return JS_EXCEPTION;
     for (size_t i = 0; i < len; i++) h = (h ^ p[i]) * 16777619u; return JS_NewInt32(c, (int32_t)h); }
-// keyboard(header, text, max): the system's software keyboard (online name, an invite); null when cancelled. On the PC:
-// KI_KBD's text (tests), else null
+// keyboard(header, text, max, guide, sub): the system's software keyboard (online name, an invite, a file in downloads, confirm's
+// yes / no); null when cancelled. The sub text shows under the header. The header shows only with max 1..32 (the line layout), the guide (default: the header) only while the box is
+// empty: the file prompts start empty, with their explanation as the guide. On the PC: KI_KBD's text (tests), else null
 static JSValue js_keyboard(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
 #ifdef __SWITCH__
-    const char *h = JS_ToCString(c, v[0]), *s0 = n > 1 && JS_IsString(v[1]) ? JS_ToCString(c, v[1]) : NULL; int32_t max = 300; if (n > 2) JS_ToInt32(c, &max, v[2]); if (max < 1 || max > 500) max = 300;
+    const char *h = JS_ToCString(c, v[0]), *s0 = n > 1 && JS_IsString(v[1]) ? JS_ToCString(c, v[1]) : NULL, *g = n > 3 && JS_IsString(v[3]) ? JS_ToCString(c, v[3]) : NULL, *sub = n > 4 && JS_IsString(v[4]) ? JS_ToCString(c, v[4]) : NULL; int32_t max = 300; if (n > 2) JS_ToInt32(c, &max, v[2]); if (max < 1 || max > 500) max = 300;
     SwkbdConfig k; static char out[2048]; out[0] = 0; bool ok = false;
-    if (R_SUCCEEDED(swkbdCreate(&k, 0))) { swkbdConfigMakePresetDefault(&k); swkbdConfigSetType(&k, SwkbdType_Normal); swkbdConfigSetHeaderText(&k, h ? h : ""); swkbdConfigSetGuideText(&k, h ? h : ""); swkbdConfigSetInitialText(&k, s0 ? s0 : ""); swkbdConfigSetStringLenMax(&k, (u32)max); swkbdConfigSetBlurBackground(&k, true);
+    if (R_SUCCEEDED(swkbdCreate(&k, 0))) { swkbdConfigMakePresetDefault(&k); swkbdConfigSetType(&k, SwkbdType_Normal); swkbdConfigSetTextDrawType(&k, SwkbdTextDrawType_Line); swkbdConfigSetHeaderText(&k, h ? h : ""); swkbdConfigSetGuideText(&k, g ? g : h ? h : ""); if (sub) swkbdConfigSetSubText(&k, sub); swkbdConfigSetInitialText(&k, s0 ? s0 : ""); swkbdConfigSetStringLenMax(&k, (u32)max); swkbdConfigSetBlurBackground(&k, true);
         ok = R_SUCCEEDED(swkbdShow(&k, out, sizeof out)); swkbdClose(&k); }
-    if (h) JS_FreeCString(c, h); if (s0) JS_FreeCString(c, s0); return ok ? JS_NewString(c, out) : JS_NULL;
+    if (h) JS_FreeCString(c, h); if (s0) JS_FreeCString(c, s0); if (g) JS_FreeCString(c, g); if (sub) JS_FreeCString(c, sub); return ok ? JS_NewString(c, out) : JS_NULL;
 #else
     const char *e = getenv("KI_KBD"); return e ? JS_NewString(c, e) : JS_NULL;
 #endif
@@ -183,6 +194,9 @@ static JSValue js_list(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
         JSValue o = JS_NewObject(c); JS_SetPropertyStr(c, o, "name", JS_NewString(c, e->d_name)); JS_SetPropertyStr(c, o, "size", JS_NewInt64(c, (int64_t)st.st_size));
         JS_SetPropertyStr(c, o, "mtime", JS_NewFloat64(c, (double)st.st_mtime * 1000)); JS_SetPropertyStr(c, o, "dir", JS_NewBool(c, S_ISDIR(st.st_mode))); JS_SetPropertyUint32(c, a, i++, o); }
     closedir(d); return a; }
+// remove(path): deletes one file under the game folder (not a folder); true when it was there and is gone
+static JSValue js_remove(JSContext *c, JSValueConst t, int n, JSValueConst *v) { char p[768]; const char *s = JS_ToCString(c, v[0]); if (!s) return JS_EXCEPTION; bool ok = s[0] && !strstr(s, ".."); full(p, sizeof p, s); JS_FreeCString(c, s);
+    struct stat st; return JS_NewBool(c, ok && !stat(p, &st) && S_ISREG(st.st_mode) && !unlink(p)); }
 static JSValue js_text(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // UTF-8 bytes -> string
     size_t len, off = 0, bpe; uint8_t *b = JS_GetTypedArrayType(v[0]) >= 0 ? NULL : JS_GetArrayBuffer(c, &len, v[0]);
     if (!b) { JS_FreeValue(c, JS_GetException(c)); JSValue a = JS_GetTypedArrayBuffer(c, v[0], &off, &len, &bpe); if (JS_IsException(a)) return a; size_t l; b = JS_GetArrayBuffer(c, &l, a) + off; JS_FreeValue(c, a); }
@@ -809,8 +823,15 @@ static const JSCFunctionListEntry gl_functions[] = {
     E("getProgramParameter", g_nop, 2), E("getAttribLocation", g_nop, 2), E("enableVertexAttribArray", g_nop, 1), E("vertexAttribPointer", g_nop, 6), E("deleteProgram", g_nop, 1), E("deleteShader", g_nop, 1)};
 
 // ---- gamepads: standard mapping by position (Switch B = button 0) ----
-static uint64_t pad_word; static float stick[4];
-GLF(js_pad) { JSValue a = JS_NewArray(c); JS_SetPropertyUint32(c, a, 0, JS_NewInt64(c, pad_word)); for (int i = 0; i < 4; i++) JS_SetPropertyUint32(c, a, i + 1, JS_NewFloat64(c, stick[i])); return a; }
+static uint64_t pad_word, pad_word2; static float stick[4], stick2[4]; static bool pad2_on;   // player 2: a second controller (Local Versus, Tournament)
+// the touch screen, read with the pad each frame: up to 4 fingers, [id, x, y] in screen pixels (1280 x 720). On the PC KI_TOUCH
+// scripts it for tests: "from-to:x,y" or "from-to:x,y>x2,y2" (moving from the first point to the second), ';' between
+static int touch_n; static float touch_xy[8]; static uint32_t touch_id[4];
+GLF(js_touch) { JSValue a = JS_NewArray(c); for (int i = 0; i < touch_n; i++) { JSValue t = JS_NewArray(c); JS_SetPropertyUint32(c, t, 0, JS_NewInt32(c, (int32_t)touch_id[i])); JS_SetPropertyUint32(c, t, 1, JS_NewFloat64(c, touch_xy[2 * i]));
+        JS_SetPropertyUint32(c, t, 2, JS_NewFloat64(c, touch_xy[2 * i + 1])); JS_SetPropertyUint32(c, a, (uint32_t)i, t); } return a; }
+// [buttons, 4 stick axes] for player 1, then the same for player 2 and whether a second controller is there
+GLF(js_pad) { JSValue a = JS_NewArray(c); JS_SetPropertyUint32(c, a, 0, JS_NewInt64(c, pad_word)); for (int i = 0; i < 4; i++) JS_SetPropertyUint32(c, a, i + 1, JS_NewFloat64(c, stick[i]));
+    JS_SetPropertyUint32(c, a, 5, JS_NewInt64(c, pad_word2)); for (int i = 0; i < 4; i++) JS_SetPropertyUint32(c, a, i + 6, JS_NewFloat64(c, stick2[i])); JS_SetPropertyUint32(c, a, 10, JS_NewBool(c, pad2_on)); return a; }
 GLF(js_now) { return JS_NewFloat64(c, now_ms()); }
 GLF(js_print) { const char *s = JS_ToCString(c, v[0]); say("%s", s ? s : "?"); JS_FreeCString(c, s); return JS_UNDEFINED; }
 GLF(js_quit) { quit = true; return JS_UNDEFINED; }
@@ -968,8 +989,8 @@ static void rejected(JSContext *c, JSValueConst p, JSValueConst reason, bool han
 #ifdef __SWITCH__
 // buttons pressed between two frames (a press shorter than a long frame, say while a fight loads) still count: a thread
 // samples the pad every 4 ms and the frame takes what it saw held since the last one
-static uint64_t pad_latch; static volatile bool input_run;
-static void input_thread(void *a) { PadState p; padInitializeDefault(&p); while (input_run) { padUpdate(&p); __atomic_fetch_or(&pad_latch, padGetButtons(&p), __ATOMIC_RELAXED); svcSleepThread(4000000); } }
+static uint64_t pad_latch, pad_latch2; static volatile bool input_run;
+static void input_thread(void *a) { PadState p, p2; padInitializeDefault(&p); padInitialize(&p2, HidNpadIdType_No2); while (input_run) { padUpdate(&p); padUpdate(&p2); __atomic_fetch_or(&pad_latch, padGetButtons(&p), __ATOMIC_RELAXED); __atomic_fetch_or(&pad_latch2, padGetButtons(&p2), __ATOMIC_RELAXED); svcSleepThread(4000000); } }
 #endif
 static double lw_js, lw_sleep;   // the loading window's time in timers / decoded pictures, and asleep waiting for them (the stats line)
 static double t_main;   // start-up times: "start: ..." lines
@@ -998,8 +1019,8 @@ static void game(void *arg) {
     JS_NewClassID(rt, &bitmap_id); JS_NewClass(rt, bitmap_id, &bitmap_class); JS_NewClassID(rt, &sound_id); JS_NewClass(rt, sound_id, &sound_class); JS_SetClassProto(c, sound_id, JS_NewObject(c)); JSValue bp = JS_NewObject(c);
     JS_SetPropertyStr(c, bp, "close", JS_NewCFunction(c, js_bitmap_close, "close", 0)); JS_SetPropertyStr(c, bp, "pixels", JS_NewCFunction(c, js_bitmap_pixels, "pixels", 0)); JS_SetClassProto(c, bitmap_id, bp);
     JS_SetPropertyFunctionList(c, gl, gl_functions, sizeof gl_functions / sizeof *gl_functions);
-    static const JSCFunctionListEntry fns[] = {E("read", js_read, 1), E("size", js_size, 1), E("wsOpen", js_ws_open, 2), E("wsSend", js_ws_send, 2), E("wsClose", js_ws_close, 3), E("http", js_http, 5), E("netCancel", js_net_cancel, 1), E("netPoll", js_net_poll, 1), E("random", js_random, 1), E("keyboard", js_keyboard, 3), E("fnv16", js_fnv16, 2), E("fnvBytes", js_fnv_bytes, 2), E("write", js_write, 2), E("list", js_list, 1), E("text", js_text, 1), E("bytes", js_bytes, 1), E("gunzip", js_gunzip, 1), E("inflate", js_inflate, 4), E("bitmap", js_bitmap, 4), E("decode", js_decode, 2),
-        E("decoded", js_decoded, 1), E("artFrame", js_art_frame, 4), E("pad", js_pad, 0), E("now", js_now, 0), E("print", js_print, 1), E("quit", js_quit, 0), E("run", js_run, 2), E("sourceHash", js_source_hash, 1), E("strokePrefix", js_stroke_prefix, 8), E("qbcTidy", js_qbc_tidy, 0), E("stats", js_stats, 0), E("mem", js_mem, 0), E("memParts", js_mem_parts, 0)
+    static const JSCFunctionListEntry fns[] = {E("read", js_read, 1), E("size", js_size, 1), E("wsOpen", js_ws_open, 2), E("wsSend", js_ws_send, 2), E("wsClose", js_ws_close, 3), E("http", js_http, 5), E("netCancel", js_net_cancel, 1), E("netPoll", js_net_poll, 1), E("random", js_random, 1), E("keyboard", js_keyboard, 3), E("fnv16", js_fnv16, 2), E("fnvBytes", js_fnv_bytes, 2), E("sha256", js_sha256, 1), E("ecGenerate", js_ec_generate, 0), E("ecSign", js_ec_sign, 2), E("ecVerify", js_ec_verify, 3), E("ecPublic", js_ec_public, 1), E("write", js_write, 2), E("list", js_list, 1), E("remove", js_remove, 1), E("text", js_text, 1), E("bytes", js_bytes, 1), E("gunzip", js_gunzip, 1), E("inflate", js_inflate, 4), E("bitmap", js_bitmap, 4), E("decode", js_decode, 2),
+        E("decoded", js_decoded, 1), E("artFrame", js_art_frame, 4), E("pad", js_pad, 0), E("touch", js_touch, 0), E("now", js_now, 0), E("print", js_print, 1), E("quit", js_quit, 0), E("run", js_run, 2), E("sourceHash", js_source_hash, 1), E("strokePrefix", js_stroke_prefix, 8), E("qbcTidy", js_qbc_tidy, 0), E("stats", js_stats, 0), E("mem", js_mem, 0), E("memParts", js_mem_parts, 0)
 #ifdef QJS_REFERRERS
         , E("debugPath", js_debug_path, 1), E("debugCounts", js_debug_counts, 0)
 #endif
@@ -1014,22 +1035,29 @@ static void game(void *arg) {
     say("start: script engine %.0f ms", now_ms() - t_main); JSValueConst a = JS_NewString(c, "native/env.js"); JS_FreeValue(c, js_run(c, JS_UNDEFINED, 1, &a)); a = JS_NewString(c, "native/boot.js"); JS_FreeValue(c, js_run(c, JS_UNDEFINED, 1, &a)); double tj = now_ms(); jobs(rt); if (strstr(query, "startlog")) say("start: waiting jobs %.0f ms", now_ms() - tj); say("start: game scripts done %.0f ms", now_ms() - t_main); if (strstr(query, "startlog")) say("start: %d scripts from qbc.bin (%.1f of %.1f MB, %d records): reading %.0f ms (%.1f MB read ahead by %.0f ms), making them %.0f ms, source hashes %.0f ms", st_n, st_bytes / 1048576.0, qbc_end / 1048576.0, qbc_n, st_io, qpre_bytes / 1048576.0, qpre_ms, st_de, st_hash);
     JSValue frame = JS_GetPropertyStr(c, g, "frame_"); JSValue pump = JS_GetPropertyStr(c, g, "pump_"), timers = JS_GetPropertyStr(c, g, "timers_"); double t0 = now_ms(), slow = 0, busy = 0; int count = 0, late = 0, over = 0; double shown = now_ms(); extern double gfx_waited;
 #ifdef __SWITCH__
-    PadState pad; padConfigureInput(2, HidNpadStyleSet_NpadStandard); padInitializeDefault(&pad);
+    PadState pad, pad2; padConfigureInput(2, HidNpadStyleSet_NpadStandard); padInitializeDefault(&pad); padInitialize(&pad2, HidNpadIdType_No2); hidInitializeTouchScreen();   // player 1: controller 1 or handheld; player 2: controller 2
     static Thread in_th; input_run = true; bool in_ok = R_SUCCEEDED(threadCreate(&in_th, input_thread, NULL, NULL, 0x4000, 0x2B, 2)); if (in_ok) threadStart(&in_th);
 #endif
     while (!quit) {
 #ifdef __SWITCH__
-        if (!appletMainLoop()) break; padUpdate(&pad); uint64_t k = padGetButtons(&pad) | __atomic_exchange_n(&pad_latch, 0, __ATOMIC_RELAXED); pad_word = 0;
+        if (!appletMainLoop()) break; padUpdate(&pad); padUpdate(&pad2); uint64_t k = padGetButtons(&pad) | __atomic_exchange_n(&pad_latch, 0, __ATOMIC_RELAXED), k2 = padGetButtons(&pad2) | __atomic_exchange_n(&pad_latch2, 0, __ATOMIC_RELAXED); pad_word = pad_word2 = 0;
         // by letter (the user's choice, 2026-12-23): Switch A is the game's A (confirm), B its B (back), X its X, Y its Y; js/boot.js names
         // the Nintendo prompts the same way, so every prompt shows the Switch button to press
         static const struct { uint64_t nx; int b; } map[] = {{HidNpadButton_A, 0}, {HidNpadButton_B, 1}, {HidNpadButton_X, 2}, {HidNpadButton_Y, 3}, {HidNpadButton_L, 4}, {HidNpadButton_R, 5}, {HidNpadButton_ZL, 6}, {HidNpadButton_ZR, 7},
             {HidNpadButton_Minus, 8}, {HidNpadButton_Plus, 9}, {HidNpadButton_StickL, 10}, {HidNpadButton_StickR, 11}, {HidNpadButton_Up, 12}, {HidNpadButton_Down, 13}, {HidNpadButton_Left, 14}, {HidNpadButton_Right, 15}};
-        for (size_t i = 0; i < sizeof map / sizeof *map; i++) if (k & map[i].nx) pad_word |= 1u << map[i].b;
-        for (int i = 0; i < 2; i++) { HidAnalogStickState s = padGetStickPos(&pad, i); stick[i * 2] = s.x / 32767.f; stick[i * 2 + 1] = -s.y / 32767.f; }
+        for (size_t i = 0; i < sizeof map / sizeof *map; i++) { if (k & map[i].nx) pad_word |= 1u << map[i].b; if (k2 & map[i].nx) pad_word2 |= 1u << map[i].b; }
+        for (int i = 0; i < 2; i++) { HidAnalogStickState s = padGetStickPos(&pad, i); stick[i * 2] = s.x / 32767.f; stick[i * 2 + 1] = -s.y / 32767.f; s = padGetStickPos(&pad2, i); stick2[i * 2] = s.x / 32767.f; stick2[i * 2 + 1] = -s.y / 32767.f; }
+        pad2_on = padIsConnected(&pad2);
+        { HidTouchScreenState ts; touch_n = 0; if (hidGetTouchScreenStates(&ts, 1) && ts.count > 0) { touch_n = ts.count > 4 ? 4 : ts.count; for (int i = 0; i < touch_n; i++) { touch_id[i] = ts.touches[i].finger_id; touch_xy[2 * i] = (float)ts.touches[i].x; touch_xy[2 * i + 1] = (float)ts.touches[i].y; } } }
         if ((k & (HidNpadButton_Plus | HidNpadButton_Minus)) == (HidNpadButton_Plus | HidNpadButton_Minus) && (k & HidNpadButton_L) && (k & HidNpadButton_R)) break;   // L + R + Plus + Minus leaves
 #endif
 #ifndef __SWITCH__
         { static const char *script; static int f; if (!script && !(script = getenv("KI_PAD"))) script = ""; pad_word = 0; for (const char *q = script; *q;) { int a, b; unsigned m; if (sscanf(q, "%d-%d:%x", &a, &b, &m) == 3 && f >= a && f < b) pad_word |= m; q = strchr(q, ','); if (!q) break; q++; } f++; }   // KI_PAD="60-64:2,120-124:2000": buttons (hex) held in those frames
+        { static const char *script; static int f; if (!script && !(script = getenv("KI_PAD2"))) script = ""; pad_word2 = 0; pad2_on = *script != 0; for (const char *q = script; *q;) { int a, b; unsigned m; if (sscanf(q, "%d-%d:%x", &a, &b, &m) == 3 && f >= a && f < b) pad_word2 |= m; q = strchr(q, ','); if (!q) break; q++; } f++; }   // KI_PAD2: player 2's, and there is a second controller
+        { static const char *script; static int f; if (!script && !(script = getenv("KI_TOUCH"))) script = ""; touch_n = 0;
+            for (const char *q = script; *q;) { int a, b; float x, y, x2, y2; int n = sscanf(q, "%d-%d:%f,%f>%f,%f", &a, &b, &x, &y, &x2, &y2);
+                if (n >= 4 && f >= a && f < b && touch_n < 4) { float t = n == 6 && b - 1 > a ? (float)(f - a) / (float)(b - 1 - a) : 0; touch_id[touch_n] = 0; touch_xy[2 * touch_n] = n == 6 ? x + (x2 - x) * t : x; touch_xy[2 * touch_n + 1] = n == 6 ? y + (y2 - y) * t : y; touch_n++; }
+                q = strchr(q, ';'); if (!q) break; q++; } f++; }   // KI_TOUCH="100-106:640,360;200-260:400,300>400,100": a tap, then a drag
 #endif
         gfx_waited = 0; double t = now_ms(); call_t = t; JSValue r = JS_Call(c, frame, g, 0, NULL); if (JS_IsException(r)) report(c, "frame"); JS_FreeValue(c, r); jobs(rt);
         double d = now_ms() - t - gfx_waited; busy += d; if (d > 16.6) over++;

@@ -26,9 +26,16 @@ let frameNo = 0; G.pump_ = () => nx.decoded(finished);
 // due timers, in order; the host calls it again while the frame has time left (host.c), so that a chain of setTimeout(0)
 // (work cut in slices, scheduler.yield) moves on several times a frame as in a browser rather than once
 G.timers_ = () => { if (!timers.length) return 0; const now = nx.now(), due = timers.filter(t => t.at <= now); if (!due.length) return 0; due.sort((a, b) => a.at - b.at || a.id - b.id); for (const t of due) { const i = timers.indexOf(t); if (i < 0) continue; if (t.every) t.at = now + t.every; else timers.splice(i, 1); guard(t.f, ...t.a); } return due.length; };
+// work done in pieces between frames (the art decoders, the texture preload): on menus and the ladder all of them together get
+// ms of a frame; each took its own ms before, so eight effect decoders froze the main menu ~70 ms (PC) at once. While a fight
+// loads each piece still takes its own: the load is what the player waits for there. Returns the piece's deadline.
+let frameNo_ = 0, sliceF_ = -1, sliceEnd_ = 0; const noSlice_ = /noslice/.test(nx.query);   // &noslice: each piece its own ms, as before
+G.nxSlice_ = async (ms) => { await new Promise((r) => setTimeout(r, 0));
+  for (;;) { if (noSlice_ || G.__app?.screen?.loadingComplete === false) return nx.now() + ms; if (frameNo_ !== sliceF_) { sliceF_ = frameNo_; sliceEnd_ = nx.now() + ms; }
+    if (nx.now() < sliceEnd_) return sliceEnd_; await new Promise((r) => G.requestAnimationFrame(r)); } };
 G.frame_ = () => {
-  const now = nx.now();
-  nx.decoded(finished); audioFrame(); netPoll_();
+  const now = nx.now(); frameNo_++;
+  nx.decoded(finished); audioFrame(); netPoll_(); G.touchFrame_?.();
   G.timers_();
   const list = frames; frames = []; const at = performance.now(); for (const f of list) guard(f.f, at);
   if (pendingRejections.size) { for (const r of pendingRejections.values()) console.error('Unhandled rejection:', r); pendingRejections.clear(); }
@@ -150,7 +157,8 @@ class Element_ extends Node_ {
   get id() { return this.attrs.get('id') || ''; } set id(v) { this.attrs.set('id', String(v)); rev.v++; dirty_(this); if (watchA) attr_(this, 'id'); }
   get dataset() { const a = this.attrs, el = this; return this.data_ ||= new Proxy({}, { get: (_, k) => typeof k === 'string' ? a.get('data-' + dash(k)) : undefined, set: (_, k, v) => { k = 'data-' + dash(k); v = String(v); if (a.get(k) !== v) { a.set(k, v); rev.v++; dirty_(el); if (watchA) attr_(el, k); } return true; }, has: (_, k) => a.has('data-' + dash(k)), deleteProperty: (_, k) => { if (a.delete('data-' + dash(k))) { rev.v++; dirty_(el); if (watchA) attr_(el, 'data-' + dash(k)); } return true; }, ownKeys: () => [...a.keys()].filter(k => k.startsWith('data-')).map(k => camel(k.slice(5))), getOwnPropertyDescriptor: (_, k) => a.has('data-' + dash(k)) ? { value: a.get('data-' + dash(k)), enumerable: true, configurable: true, writable: true } : undefined }); }
   getAttribute(k) { if (k === 'class') return this.cls ? this.className : null; if (k === 'hidden') return this.hidden ? '' : null; if (k === 'value' && !this.attrs.has(k)) return this.value === '' ? null : String(this.value); return this.attrs.has(k) ? this.attrs.get(k) : null; }
-  setAttribute(k, v) { v = String(v); if (k === 'class') this.className = v; else if (k === 'style') this.style.cssText = v; else { if (this.attrs.get(k) !== v) { rev.v++; dirty_(this); if (watchA) attr_(this, k); } this.attrs.set(k, v); if (k === 'hidden' || k === 'disabled' || k === 'checked' || k === 'selected') this[k] = true; else if (k === 'value' || k === 'src' || k === 'type' || k === 'name' || k === 'title' || k === 'href' || k === 'min' || k === 'max' || k === 'width' || k === 'height') { if (k === 'width' || k === 'height') this[k] = +v || 0; else this[k] = v; } } }
+  // (type, name, title, min, max and other reflected properties read the attribute: the accessors below Fragment)
+  setAttribute(k, v) { v = String(v); if (k === 'class') this.className = v; else if (k === 'style') this.style.cssText = v; else { if (this.attrs.get(k) !== v) { rev.v++; dirty_(this); if (watchA) attr_(this, k); } this.attrs.set(k, v); if (k === 'hidden' || k === 'disabled' || k === 'checked' || k === 'selected') this[k] = true; else if (k === 'value' || k === 'src' || k === 'href' || k === 'width' || k === 'height') { if (k === 'width' || k === 'height') this[k] = +v || 0; else this[k] = v; } } }
   setAttributeNS(n, k, v) { this.setAttribute(k, v); } removeAttribute(k) { if (this.attrs.delete(k)) { rev.v++; dirty_(this); if (watchA) attr_(this, k); } if (k === 'style') this.style.cssText = ''; if (k === 'hidden' || k === 'disabled' || k === 'checked') this[k] = false; if (k === 'class') { shaped_('cls', [...(this.cls || [])]); this.cls = null; } } hasAttribute(k) { return this.getAttribute(k) !== null; } toggleAttribute(k, on) { if (on ?? !this.hasAttribute(k)) this.setAttribute(k, ''); else this.removeAttribute(k); }
   get children() { return this.childNodes.filter(n => n.nodeType === 1); } get childElementCount() { return this.children.length; } get firstElementChild() { return this.childNodes.find(n => n.nodeType === 1) || null; } get lastElementChild() { return this.children.at(-1) || null; }
   get nextElementSibling() { let n = this.nextSibling; while (n && n.nodeType !== 1) n = n.nextSibling; return n; } get previousElementSibling() { let n = this.previousSibling; while (n && n.nodeType !== 1) n = n.previousSibling; return n; }
@@ -170,12 +178,32 @@ class Element_ extends Node_ {
   animate() { return { cancel: noop, finish: noop, play: noop, pause: noop, finished: Promise.resolve(), onfinish: null, addEventListener: noop, currentTime: 0 }; } getAnimations() { return []; }
 }
 class Fragment extends Element_ { constructor() { super('#fragment'); this.nodeType = 11; } }
+// properties a browser reflects to attributes, so selectors see them: the Stage Editor makes el('input', {type: 'checkbox'}) and
+// then looks for input[type=checkbox] (it could not open while type stayed a plain property)
+for (const [k, at] of [['type', 'type'], ['name', 'name'], ['placeholder', 'placeholder'], ['title', 'title'], ['min', 'min'], ['max', 'max'], ['step', 'step'], ['htmlFor', 'for'], ['alt', 'alt']])
+  Object.defineProperty(Element_.prototype, k, { configurable: true, get() { const v = this.attrs.get(at); return v ?? (k === 'type' ? (this.localName === 'input' ? 'text' : this.localName === 'button' ? 'submit' : '') : ''); }, set(v) { this.setAttribute(at, v); } });
+for (const [k, at] of [['role', 'role'], ...['label', 'hidden', 'live', 'pressed', 'selected', 'expanded', 'checked', 'disabled', 'current', 'valueNow', 'valueMin', 'valueMax', 'valueText'].map((x) => ['aria' + x[0].toUpperCase() + x.slice(1), 'aria-' + x.toLowerCase()])])
+  Object.defineProperty(Element_.prototype, k, { configurable: true, get() { return this.attrs.get(at) ?? null; }, set(v) { if (v === null || v === undefined) this.removeAttribute(at); else this.setAttribute(at, v); } });   // role, aria-*: null when absent
+// value and checked: a form control in the page draws them (paint.js control), so a change lays the page out again, as an edit
+// to the element would; the same value again, or one off the page, costs nothing
+const FORMV_ = new Set(['input', 'select', 'textarea']);
+Object.defineProperty(Element_.prototype, 'value', { configurable: true, get() { return this.v__ ?? ''; }, set(v) { const o = this.v__; this.v__ = v; if (o !== undefined && o !== v && this.parentNode && FORMV_.has(this.localName)) { rev.v++; dirty_(this); } } });
+Object.defineProperty(Element_.prototype, 'checked', { configurable: true, get() { return !!this.c__; }, set(v) { v = !!v; if (v !== !!this.c__) { this.c__ = v; if (this.parentNode) { rev.v++; dirty_(this); } } } });
+Object.defineProperty(Element_.prototype, 'maxLength', { configurable: true, get() { const v = parseInt(this.attrs.get('maxlength'), 10); return v >= 0 ? v : -1; }, set(v) { this.setAttribute('maxlength', v); } });
 function parse(root, h) { const stack = [root]; const re = /<!--[\s\S]*?-->|<\/([\w-]+)\s*>|<([\w:-]+)((?:\s+[\w:@.-]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>]+))?)*)\s*(\/?)>|([^<]+|<)/g; let m;
   while ((m = re.exec(h))) { const top = stack[stack.length - 1]; if (m[1]) { const t = m[1].toLowerCase(); for (let i = stack.length - 1; i > 0; i--) if (stack[i].localName === t) { stack.length = i; break; } }
     else if (m[2]) { const e = doc.createElement(m[2].toLowerCase()); if (m[3]) for (const a of m[3].matchAll(/([\w:@.-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g)) e.setAttribute(a[1], decode(a[2] ?? a[3] ?? a[4] ?? '')); top.appendChild(e); if (!m[4] && !VOID.has(e.localName)) stack.push(e); else if (m[4] && e.localName === 'g') ; }
     else if (m[5]) top.appendChild(new Text_(decode(m[5]))); }
   for (const s of root.querySelectorAll('select')) if (!s.value) s.value = (s.querySelector('option[selected]') || s.querySelector('option'))?.value ?? ''; }
 class Option_ extends Element_ { constructor(tag) { super(tag); delete this.value; } get value() { return this.attrs.get('value') ?? this.textContent; } set value(v) { this.attrs.set('value', String(v)); } }
+// <select>: its value is its chosen option's, as in a browser: the one set, else one marked selected, else the first that is
+// not disabled (Palette Studio fills its lists with new Option and reads the value without setting one: it was '')
+class Select_ extends Element_ { constructor(tag) { super(tag); delete this.value; this.v_ = undefined; }
+  get value() { const o = this.options; if (!o.length) return this.v_ ?? ''; if (this.v_ !== undefined) { const v = String(this.v_); if (o.some((x) => String(x.value) === v)) return v; }
+    const s = o.find((x) => x.selected || x.attrs.has('selected')) || o.find((x) => !x.disabled) || o[0]; return String(s.value); }
+  set value(v) { v = v == null ? '' : String(v); if (v !== this.v_) { const o = this.v_; this.v_ = v; if (o !== undefined && this.parentNode) { rev.v++; dirty_(this); } } } }
+// new Option(text, value, defaultSelected, selected), as Palette Studio makes its lists (it failed to open without it)
+G.HTMLOptionElement = Option_; G.Option = function Option(text = '', value, defaultSelected = false, selected = false) { const o = doc.createElement('option'); o.textContent = String(text); if (value !== undefined) o.value = value; if (defaultSelected) o.setAttribute('selected', ''); o.selected = !!selected; return o; };
 G.css_ = { compound, chain, selector }; G.HTMLElement = G.Element = Element_; G.Node = Node_; G.Text = Text_; G.DocumentFragment = Fragment;
 for (const n of ['HTMLSelectElement', 'HTMLInputElement', 'HTMLButtonElement', 'HTMLTextAreaElement', 'HTMLAnchorElement', 'HTMLDivElement', 'SVGElement', 'HTMLDialogElement']) G[n] = class extends Element_ {};
 
@@ -375,7 +403,7 @@ const local = (u) => { u = decodeURIComponent(String(u).replace(/^https?:\/\/[^/
 G.Blob = class Blob { constructor(parts = [], o = {}) { this.type = o.type || ''; if (parts.raw) { Object.assign(this, parts.raw); return; } const l = parts.map(p => typeof p === 'string' ? new Uint8Array(nx.bytes(p)) : p instanceof Blob ? new Uint8Array(p.sync()) : p instanceof ArrayBuffer ? new Uint8Array(p) : new Uint8Array(p.buffer, p.byteOffset, p.byteLength)); let n = 0; for (const x of l) n += x.length; const b = new Uint8Array(n); n = 0; for (const x of l) { b.set(x, n); n += x.length; } this.buf = b.buffer; this.off = 0; this.size = b.length; }
   slice(a = 0, b = this.size, type = '') { a = Math.max(0, Math.min(this.size, a)); b = Math.max(a, Math.min(this.size, b)); return new Blob({ raw: { buf: this.buf, off: this.off + a, size: b - a }, map: 0 }, { type }); }
   sync() { return this.off === 0 && this.size === this.buf.byteLength ? this.buf : this.buf.slice(this.off, this.off + this.size); } async arrayBuffer() { return this.sync(); } async text() { return nx.text(this.sync()); } stream() { return { blob: this, pipeThrough: (t) => t.through(this.sync()) }; } };
-G.File = class extends Blob {};
+G.File = class extends Blob { constructor(parts = [], name = '', o = {}) { super(parts, o); this.name = String(name); this.lastModified = o.lastModified ?? Date.now(); this.webkitRelativePath = ''; } };
 G.DecompressionStream = class { constructor(f) { this.f = f; } through(b) { if (!syncIO_ && b.byteLength >= BIG_) return { pending: gunzipAsync_(b), src: b, pipeThrough: (t) => t.through(nx.gunzip(b)) }; const out = nx.gunzip(b); return { raw: out, pipeThrough: (t) => t.through(out) }; } };
 G.Headers = class { constructor(o) { this.m = new Map(Object.entries(o || {}).map(([k, v]) => [k.toLowerCase(), String(v)])); } get(k) { return this.m.get(k.toLowerCase()) ?? null; } has(k) { return this.m.has(k.toLowerCase()); } set(k, v) { this.m.set(k.toLowerCase(), v); } };
 G.Response = class Response { constructor(body, o = {}) { const pend = body?.pending; if (pend) { this.src_ = body.src; this.p_ = pend.then((x) => { if (this.src_) { this.b_ = x; this.src_ = null; } }, (e) => { this.err_ = e; this.src_ = null; }); body = null; } this.status = o.status ?? 200; this.ok = this.status >= 200 && this.status < 300; this.statusText = ''; this.headers = new Headers(o.headers); this.url = o.url || ''; this.b_ = pend ? null : body == null ? new ArrayBuffer(0) : body.raw ? body.raw : body instanceof ArrayBuffer ? body : body instanceof Blob ? body.sync() : typeof body === 'string' ? nx.bytes(body) : body.blob ? body.blob.sync() : new Blob([body]).sync(); }
@@ -386,12 +414,12 @@ const missing = new Set();
 // sizes kept: a file outside a pack costs a stat on the SD card each time (2 to 8 ms on the Switch: the main menu's music,
 // read from disk/kinst.raw in pieces, asked 21 in one frame). Only the port writes files, all under native/: those are asked anew
 const sizes_ = new Map(), sizeOf_ = (p) => { if (p.startsWith('native/')) return nx.size(p); let n = sizes_.get(p); if (n === undefined) sizes_.set(p, n = nx.size(p)); return n; };
-const fetchLocal_ = async (u, o = {}) => { const p = local(u?.url || u), size = sizeOf_(p); if (size < 0) { if (!missing.has(p)) { missing.add(p); if (!/textures\.kipack$/.test(p)) nx.print('404 ' + p); } return new Response(null, { status: 404, url: p }); } if (o.method === 'HEAD') return new Response(null, { url: p, headers: { 'content-length': size } });
+const fetchLocal_ = async (u, o = {}) => { const p = local(u?.url || u); if (p.startsWith('api/')) return api_(p, o); const size = sizeOf_(p); if (size < 0) { if (!missing.has(p)) { missing.add(p); if (!/textures\.kipack$/.test(p)) nx.print('404 ' + p); } return new Response(null, { status: 404, url: p }); } if (o.method === 'HEAD') return new Response(null, { url: p, headers: { 'content-length': size } });
   const range = /bytes=(\d+)-(\d*)/.exec(o.headers?.Range || o.headers?.range || ''); if (range) { const a = +range[1], b = range[2] ? +range[2] : size - 1; const n = b - a + 1; return new Response(!syncIO_ && n >= BIG_ ? await readAsync_(p, a, n) : nx.read(p, a, n), { status: 206, url: p, headers: { 'content-range': `bytes ${a}-${b}/${size}` } }); } return new Response(!syncIO_ && size >= BIG_ ? await readAsync_(p) : nx.read(p), { url: p }); };
 // ---- the network (net.c): WebSocket, and fetch to other hosts (the online menus: the relays' lobby, leaderboards) ----
 // each connection is a thread in host.c that does its own reading and writing; what came arrives here once a frame
 // ?nonet (automated test runs): no connections at all, as if the console were offline
-const nonet_ = /[?&]nonet\b/.test(nx.query), sockets_ = new Map(), asks_ = new Map(), remote_ = (u) => !nonet_ && /^(https?|wss?):\/\/(?!switch(?:[:/?#]|$))[^/?#]/i.test(u);
+const nonet_ = /[?&]nonet\b/.test(nx.query), sockets_ = new Map(), asks_ = new Map(), remote_ = (u) => (!nonet_ || /^(https?|wss?):\/\/127\.0\.0\.1[:/]/i.test(u)) && /^(https?|wss?):\/\/(?!switch(?:[:/?#]|$))[^/?#]/i.test(u);   // &nonet: loopback test servers only
 const netEvent_ = (id, kind, code, text, data) => { const ws = sockets_.get(id); if (ws) { ws.event_(kind, code, text, data); return; } const f = asks_.get(id); if (f) { asks_.delete(id); f(kind, code, text, data); } };
 const netlog_ = /[?&]netlog/.test(nx.query) ? (t) => nx.print(`net ${frameNo} ${t}`) : null;   // ?netlog: each message, both ways
 const netPoll_ = () => { if (sockets_.size || asks_.size) nx.netPoll(netEvent_); };
@@ -458,21 +486,76 @@ G.URL = class URL { constructor(u, b) { const h = resolve_(u, b), m = URLRE_.exe
 const store = (file) => { let m = {}; if (file) try { const b = nx.read(file); if (b) m = JSON.parse(nx.text(b)); } catch {} let dirty = false; const save = () => { if (!file || dirty) return; dirty = true; setTimeout(() => { dirty = false; nx.write(file, JSON.stringify(m)); }, 500); };
   return { getItem: (k) => Object.hasOwn(m, k) ? m[k] : null, setItem: (k, v) => { v = String(v); if (m[k] !== v) { m[k] = v; save(); } }, removeItem: (k) => { if (Object.hasOwn(m, k)) { delete m[k]; save(); } }, clear: () => { m = {}; save(); }, key: (i) => Object.keys(m)[i] ?? null, get length() { return Object.keys(m).length; } }; };
 G.localStorage = store('native/settings.json'); G.sessionStorage = store(null);
-// <input type=file> for replays (The Vault > Replays > Import, accept .kireplay): there is no file picker, so the Switch keyboard
-// asks which file in switch/ki-ultimate/downloads (where exports go: boot.js nxDownload_) to open, the newest offered. Other file
-// inputs (audio files, texture folders) open nothing, as before.
-G.nxPickFile_ = (input) => { if (!/\.kireplay/i.test(String(input.accept || ''))) return;
-  setTimeout(() => { const l = (nx.list('downloads') || []).filter((f) => !f.dir && /\.kireplay$/i.test(f.name)).sort((a, b) => b.mtime - a.mtime);
-    const name = nx.keyboard(l.length ? 'Import from switch/ki-ultimate/downloads' : 'No .kireplay file in switch/ki-ultimate/downloads', l[0]?.name || '', 200);
-    const f = name != null && l.find((x) => x.name === name.trim()); if (!f) { if (name?.trim()) nx.print('import: no file ' + name.trim() + ' in downloads'); input.dispatchEvent(new Event('cancel')); return; }
-    const file = new File([new Uint8Array(nx.read('downloads/' + f.name))], { type: /\.kireplay$/i.test(f.name) ? 'application/octet-stream' : '' }); file.name = f.name; file.lastModified = f.mtime;
-    input.files = [file]; input.dispatchEvent(new Event('change', { bubbles: true })); }, 0); };
+// <input type=file>: there is no file picker, so files come from switch/ki-ultimate/downloads on the SD card (where exports go too:
+// boot.js nxDownload_). The Switch keyboard asks which one; its guide line says where they come from, what kind is wanted and
+// which file OK with the box left empty takes (the newest). The kind comes from the input's accept list: Replays > Import
+// (.kireplay), menu music and UI sounds (audio/*: MP3, OGG, WAV, FLAC), tracking / loops imports (.json), pictures. A folder
+// input (webkitdirectory: Options' custom texture folders) picks a folder in downloads and gets the files under it, read as
+// they are used; a multiple one takes * for all the files. WebP pictures and m4a / webm sounds are left out: nothing here
+// decodes them.
+const DL_ = 'downloads', DLS_ = 'switch/ki-ultimate/downloads';
+const AUDIO_ = ['mp3', 'ogg', 'wav', 'flac'], IMAGE_ = ['png', 'jpg', 'jpeg'], CANT_ = new Set(['webp', 'm4a', 'webm', 'mp4']);
+const exts_ = (accept) => { const out = new Set(); for (let a of String(accept || '').toLowerCase().split(',')) { a = a.trim();
+    if (a === 'audio/*') AUDIO_.forEach((x) => out.add(x)); else if (a === 'image/*') IMAGE_.forEach((x) => out.add(x)); else if (a === 'application/json') out.add('json'); else if (a === 'application/gzip') out.add('gz'); else if (a.startsWith('.')) out.add(a.slice(1)); }
+  for (const x of CANT_) out.delete(x); return out; };
+const kind_ = (ex, dir) => { const l = [...ex], has = (set) => l.length && l.every((x) => set.includes(x));
+  const k = ex.has('kireplay') ? 'replay (.kireplay)' : has(AUDIO_) ? 'audio file (MP3, OGG, WAV, FLAC)' : has(IMAGE_) ? 'picture (PNG, JPG)' : has(['json']) ? 'JSON file (.json)' : l.length ? 'file (' + l.map((x) => '.' + x).join(' ') + ')' : 'file';
+  return dir ? 'folder' + (l.length ? ' of ' + l.map((x) => '.' + x).join(' ') + ' files' : '') : k; };
+// a file on the SD card as a File, its bytes read when first used (a texture folder can hold thousands)
+const MIME_ = { mp3: 'audio/mpeg', ogg: 'audio/ogg', wav: 'audio/wav', flac: 'audio/flac', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', json: 'application/json', gz: 'application/gzip', kireplay: 'application/octet-stream' };
+const sdFile_ = (path, f, rel) => { const file = new File([], f.name, { lastModified: f.mtime, type: MIME_[f.name.toLowerCase().split('.').pop()] || '' }); file.size = f.size; file.webkitRelativePath = rel || '';
+  Object.defineProperty(file, 'buf', { configurable: true, get() { const b = nx.read(path) || new ArrayBuffer(0); Object.defineProperty(file, 'buf', { value: b, writable: true }); file.size = b.byteLength; return b; }, set(v) { Object.defineProperty(file, 'buf', { value: v, writable: true }); } }); return file; };
+const pick_ = (input) => { const dir = !!(input.webkitdirectory || input.hasAttribute?.('webkitdirectory')), many = !!(input.multiple || input.hasAttribute?.('multiple')), ex = exts_(input.accept || input.getAttribute?.('accept'));
+  const want = (n) => !ex.size || ex.has(n.toLowerCase().split('.').pop()), what = kind_(ex, dir);
+  const l = (nx.list(DL_) || []).filter((f) => (dir ? f.dir : !f.dir && want(f.name))).sort((a, b) => b.mtime - a.mtime);
+  const done = (files) => { if (!files?.length) { input.dispatchEvent(new Event('cancel')); return; } input.files = files; input.dispatchEvent(new Event('input', { bubbles: true })); input.dispatchEvent(new Event('change', { bubbles: true })); };
+  // the keyboard: at most 32 characters gives the one-line box, which shows a title and an explanation line as well as the hint;
+  // a unique start of a name is enough, so that box serves unless two names share their first 32 characters
+  const an = /^[aeiou]/i.test(what) ? 'an ' : 'a ', all = many && !dir && l.length > 1 ? '; * takes all ' + l.length : '', clip = (x, n) => x.length > n ? x.slice(0, n - 3) + '...' : x;
+  const short = new Set(l.map((f) => f.name.toLowerCase().slice(0, 32))).size === l.length;
+  let note = l.length ? 'From ' + DLS_ + '. Leave it empty for the newest' + all + '.' : 'Copy one to ' + DLS_ + ' (FTP or the SD card), then try again.';
+  for (let tries = 0; tries < 3; tries++) {
+    const head = clip(l.length ? 'Open ' + an + what : 'No ' + what + ' yet', 64), hint = l.length ? 'Newest: ' + l[0].name : 'Nothing to open', long = head + '. ' + note + (l.length ? ' Newest: ' + l[0].name + '.' : '');
+    const typed = short ? nx.keyboard(head, '', 32, clip(hint, 250), clip(note, 128)) : nx.keyboard(head, '', 200, clip(long, 250)); if (typed == null || !l.length) return done(null);
+    const t = typed.trim().toLowerCase(), base = (n) => n.toLowerCase().replace(/\.[^.]+$/, '');
+    let chosen = !t ? [l[0]] : t === '*' && many && !dir ? l : null;
+    if (!chosen) { const hit = l.find((f) => f.name.toLowerCase() === t) || l.find((f) => base(f.name) === t) || (l.filter((f) => f.name.toLowerCase().startsWith(t)).length === 1 ? l.find((f) => f.name.toLowerCase().startsWith(t)) : null); if (hit) chosen = [hit]; }
+    if (!chosen) { note = 'Nothing named "' + clip(typed.trim(), 40) + '" there. Type the start of a name, or leave it empty for the newest' + all + '.'; continue; }
+    if (!dir) return done(chosen.map((f) => sdFile_(DL_ + '/' + f.name, f)));
+    const files = [], walk = (d, rel, depth) => { for (const f of nx.list(d) || []) { if (files.length >= 20000) return; if (f.dir) { if (depth < 8) walk(d + '/' + f.name, rel + '/' + f.name, depth + 1); } else if (want(f.name)) files.push(sdFile_(d + '/' + f.name, f, rel + '/' + f.name)); } };
+    walk(DL_ + '/' + chosen[0].name, chosen[0].name, 0); nx.print('picked ' + DLS_ + '/' + chosen[0].name + ': ' + files.length + ' files'); return done(files); }
+  done(null); };
+G.nxPickFile_ = (input) => setTimeout(() => pick_(input), 0);
+// what the game's local server (serve.ps1, started by Play KI Ultimate.bat) does that the Switch can: Voice & Sound Banks' folder of
+// a fighter's own sounds, switch/ki-ultimate/Custom Characters and Stages/Sounds/<fighter>/ (api/custom-sounds/<fighter>: the
+// audio files in it; POST: sounds.json written there; /open: there is no file browser, so it says where to put the files)
+const api_ = (p, o) => { const json = (v, status = 200) => new Response(JSON.stringify(v), { status, url: p, headers: { 'content-type': 'application/json' } });
+  const m = /^api\/custom-sounds\/(ki[12]_[a-z0-9_]{1,40})(\/open)?$/.exec(p); if (!m) return json({ ok: false, error: 'Not on the Switch.' }, 404);
+  const rel = 'Custom Characters and Stages/Sounds/' + m[1] + '/', post = String(o.method || 'GET').toUpperCase() === 'POST';
+  if (m[2]) return json({ ok: false, error: 'Put the audio files (MP3, OGG, WAV, FLAC) in switch/ki-ultimate/' + rel + ' (FTP or the SD card), then Rescan files.' });
+  if (post) { const body = typeof o.body === 'string' ? o.body : o.body ? nx.text(new Blob([o.body]).sync()) : ''; if (body.length > 262144 || !body.trimStart().startsWith('{')) return json({ ok: false, error: 'Not a sounds.json.' }, 400);
+    return nx.write(rel + 'sounds.json', body) ? json({ ok: true }) : json({ ok: false, error: 'Could not write ' + rel + 'sounds.json.' }, 500); }
+  const files = [], walk = (d) => { for (const f of nx.list(rel + d) || []) { if (files.length >= 1000) return; if (f.dir) walk(d + f.name + '/'); else if (/\.(wav|ogg|mp3|flac)$/i.test(f.name)) files.push(d + f.name); } }; walk('');
+  files.sort((a, b) => a.toLowerCase() < b.toLowerCase() ? -1 : a.toLowerCase() > b.toLowerCase() ? 1 : 0);
+  return json({ ok: true, folder: rel, exists: nx.list(rel) != null, json: nx.size(rel + 'sounds.json') >= 0, local: true, files }); };
 // IndexedDB, as much as the game uses (js/ui/replays.js keeps every finished Local VS match in it, main.js a picked menu theme):
-// each database is native/idb-<name>.json, read at its first open; a store's records stay in memory as their JSON text (values
-// go through JSON, as replays are plain data: a Blob or ArrayBuffer is not kept) and the file is written a moment after a write
+// each database is native/idb-<name>.json, read at its first open; a store's records stay in memory as their JSON text (plain values
+// as JSON; binary ones in side files, enc_ below) and the file is written a moment after a write
 // transaction completes. Requests and transactions finish in order, each callback as a microtask, as in a browser.
 (() => {
-  const dbs_ = new Map(), file_ = (n) => 'native/idb-' + String(n).replace(/[^\w.-]/g, '_') + '.json';
+  const dbs_ = new Map(), file_ = (n) => 'native/idb-' + String(n).replace(/[^\w.-]/g, '_') + '.json', dir_ = (n) => 'native/idb-' + String(n).replace(/[^\w.-]/g, '_') + '/';
+  // binary values (a Blob or File: main.js's picked menu music and UI sounds; ArrayBuffers, typed arrays) are kept as files in
+  // native/idb-<name>/, the record holding {"$nxb": path, ...}; files no record names any more go as the database is written
+  const BIN_ = (x) => x instanceof Blob || x instanceof ArrayBuffer || ArrayBuffer.isView(x); let binN_ = 0;
+  const enc_ = (v, d) => { if (v === null || typeof v !== 'object' || !(BIN_(v) || Object.values(v).some(BIN_))) return JSON.stringify(v);
+    d.bin = true; return JSON.stringify(v, function (k, x) { const raw = this[k]; if (!BIN_(raw)) return x;
+      const p = dir_(d.name) + Date.now().toString(36) + '-' + (++binN_) + '.bin', b = raw instanceof Blob ? raw.sync() : raw instanceof ArrayBuffer ? raw : raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength); nx.write(p, b);
+      return raw instanceof Blob ? { $nxb: p, t: raw instanceof File ? 'File' : 'Blob', type: raw.type, name: raw.name, lastModified: raw.lastModified } : { $nxb: p, t: raw instanceof ArrayBuffer ? 'ArrayBuffer' : raw.constructor.name }; }); };
+  const dec_ = (json) => !json.includes('"$nxb"') ? JSON.parse(json) : JSON.parse(json, (k, x) => { if (!x || typeof x !== 'object' || typeof x.$nxb !== 'string') return x;
+    const b = nx.read(x.$nxb) || new ArrayBuffer(0); if (x.t === 'File' || x.t === 'Blob') { const f = x.t === 'File' ? new File([b], x.name ?? '', { type: x.type, lastModified: x.lastModified }) : new Blob([b], { type: x.type }); return f; }
+    return x.t === 'ArrayBuffer' ? b : new (G[x.t] || Uint8Array)(b); });
+  const tidy_ = (d) => { const keep = new Set(); for (const st of d.stores.values()) for (const r of st.rec.values()) for (const m of r.json.matchAll(/"\$nxb":"([^"]+)"/g)) keep.add(m[1]);
+    for (const f of nx.list(dir_(d.name)) || []) if (!f.dir && !keep.has(dir_(d.name) + f.name)) nx.remove(dir_(d.name) + f.name); };
   const ok_ = (k) => typeof k === 'number' ? !Number.isNaN(k) : typeof k === 'string' || k instanceof Date ? true : Array.isArray(k) && k.every(ok_);
   const rank_ = (k) => typeof k === 'number' ? 1 : k instanceof Date ? 2 : typeof k === 'string' ? 3 : 4;
   const cmp_ = (a, b) => { const ra = rank_(a), rb = rank_(b); if (ra !== rb) return ra - rb; if (ra === 4) { for (let i = 0; i < Math.min(a.length, b.length); i++) { const c = cmp_(a[i], b[i]); if (c) return c; } return a.length - b.length; } const x = ra === 2 ? +a : a, y = ra === 2 ? +b : b; return x < y ? -1 : x > y ? 1 : 0; };
@@ -487,12 +570,12 @@ G.nxPickFile_ = (input) => { if (!/\.kireplay/i.test(String(input.accept || ''))
   class Req_ extends Ev_ { constructor(source, tx) { super(); this.source = source; this.transaction = tx; this.result = undefined; this.error = null; this.readyState = 'pending'; this.onsuccess = this.onerror = null; } }
   const names_ = (m) => ({ contains: (n) => m.has(n), item: (i) => [...m.keys()].sort()[i] ?? null, get length() { return m.size; }, [Symbol.iterator]: () => [...m.keys()].sort()[Symbol.iterator]() });
   const load_ = (name) => { let d = dbs_.get(name); if (d) return d; d = { name, version: 0, stores: new Map(), timer: 0 };
-    try { const b = nx.read(file_(name)); if (b) { const o = JSON.parse(nx.text(b)); d.version = o.version | 0; for (const st of o.stores || []) d.stores.set(st.name, { keyPath: st.keyPath ?? null, auto: !!st.auto, next: st.next || 1, indexes: new Map(st.indexes || []), rec: new Map((st.rec || []).map(([k, v]) => [JSON.stringify(k), { k, json: JSON.stringify(v) }])) }); } }
+    try { const b = nx.read(file_(name)); if (b) { const o = JSON.parse(nx.text(b)); d.version = o.version | 0; for (const st of o.stores || []) d.stores.set(st.name, { keyPath: st.keyPath ?? null, auto: !!st.auto, next: st.next || 1, indexes: new Map(st.indexes || []), rec: new Map((st.rec || []).map(([k, v]) => [JSON.stringify(k), { k, json: JSON.stringify(v) }])) }); d.bin = b.byteLength > 0 && nx.text(b).includes('"$nxb"'); } }
     catch (e) { nx.print('indexedDB ' + name + ': ' + e.message); }
     dbs_.set(name, d); return d; };
   const save_ = (d) => { if (d.timer) return; d.timer = setTimeout(() => { d.timer = 0; let out = '{"version":' + d.version + ',"stores":[', first = true;
     for (const [n, st] of d.stores) { out += (first ? '' : ',') + '{"name":' + JSON.stringify(n) + ',"keyPath":' + JSON.stringify(st.keyPath) + ',"auto":' + st.auto + ',"next":' + st.next + ',"indexes":' + JSON.stringify([...st.indexes]) + ',"rec":[' + [...st.rec.values()].map((r) => '[' + JSON.stringify(r.k) + ',' + r.json + ']').join(',') + ']}'; first = false; }
-    nx.write(file_(d.name), out + ']}'); }, 500); };
+    nx.write(file_(d.name), out + ']}'); if (d.bin) tidy_(d); }, 500); };
   class Tx_ extends Ev_ { constructor(db, names, mode) { super(); this.db = db; this.mode = mode; this.names_ = names; this.q = []; this.error = null; this.oncomplete = this.onerror = this.onabort = null; this.done_ = false; this.dirty_ = false; this.after_ = null; this.kick_(); }
     get objectStoreNames() { return names_(new Map(this.names_.map((n) => [n, 1]))); }
     objectStore(n) { if (!this.db.d.stores.has(n) || (this.mode !== 'versionchange' && !this.names_.includes(n))) throw err_('No objectStore named ' + n + ' in this transaction', 'NotFoundError'); return new Store_(this, n); }
@@ -510,11 +593,11 @@ G.nxPickFile_ = (input) => { if (!/\.kireplay/i.test(String(input.accept || ''))
     get keyPath() { return this.st_.keyPath; } get autoIncrement() { return this.st_.auto; } get indexNames() { return names_(this.st_.indexes); }
     w_() { if (this.transaction.mode === 'readonly') throw err_('The transaction is read-only', 'ReadOnlyError'); this.transaction.dirty_ = true; }
     put(v, key, add = false) { this.w_(); const st = this.st_; let k = st.keyPath != null ? path_(v, st.keyPath) : key; if (k === undefined && st.auto) { k = st.next++; if (st.keyPath != null) v[st.keyPath] = k; } if (!ok_(k)) throw err_('The key is not valid', 'DataError'); if (typeof k === 'number' && st.auto && k >= st.next) st.next = Math.floor(k) + 1;
-      const json = JSON.stringify(v); return this.transaction.req_(this, () => { const id = JSON.stringify(k); if (add && st.rec.has(id)) throw err_('Key already exists in the object store', 'ConstraintError'); st.rec.set(id, { k, json }); return k; }); }
+      const json = enc_(v, this.transaction.db.d); return this.transaction.req_(this, () => { const id = JSON.stringify(k); if (add && st.rec.has(id)) throw err_('Key already exists in the object store', 'ConstraintError'); st.rec.set(id, { k, json }); return k; }); }
     add(v, key) { return this.put(v, key, true); }
-    get(k) { return this.transaction.req_(this, () => { if (k instanceof G.IDBKeyRange) { for (const c of cursorList_(this.st_, null, k, 'next')) return JSON.parse(this.st_.rec.get(JSON.stringify(c.pk)).json); return undefined; } const r = this.st_.rec.get(JSON.stringify(k)); return r ? JSON.parse(r.json) : undefined; }); }
+    get(k) { return this.transaction.req_(this, () => { if (k instanceof G.IDBKeyRange) { for (const c of cursorList_(this.st_, null, k, 'next')) return dec_(this.st_.rec.get(JSON.stringify(c.pk)).json); return undefined; } const r = this.st_.rec.get(JSON.stringify(k)); return r ? dec_(r.json) : undefined; }); }
     getKey(k) { return this.transaction.req_(this, () => (this.st_.rec.has(JSON.stringify(k)) ? k : undefined)); }
-    getAll(range, count) { return this.transaction.req_(this, () => cursorList_(this.st_, null, range, 'next').slice(0, count || undefined).map((c) => JSON.parse(this.st_.rec.get(JSON.stringify(c.pk)).json))); }
+    getAll(range, count) { return this.transaction.req_(this, () => cursorList_(this.st_, null, range, 'next').slice(0, count || undefined).map((c) => dec_(this.st_.rec.get(JSON.stringify(c.pk)).json))); }
     getAllKeys(range, count) { return this.transaction.req_(this, () => cursorList_(this.st_, null, range, 'next').slice(0, count || undefined).map((c) => c.pk)); }
     count(range) { return this.transaction.req_(this, () => cursorList_(this.st_, null, range, 'next').length); }
     delete(k) { this.w_(); return this.transaction.req_(this, () => { if (k instanceof G.IDBKeyRange) { for (const c of cursorList_(this.st_, null, k, 'next')) this.st_.rec.delete(JSON.stringify(c.pk)); } else this.st_.rec.delete(JSON.stringify(k)); return undefined; }); }
@@ -525,9 +608,9 @@ G.nxPickFile_ = (input) => { if (!/\.kireplay/i.test(String(input.accept || ''))
     openCursor(range, dir) { return cursor_(this, null, range, dir, true); } openKeyCursor(range, dir) { return cursor_(this, null, range, dir, false); } }
   class Index_ { constructor(store, n) { this.objectStore = store; this.name = n; } get keyPath() { return this.objectStore.st_.indexes.get(this.name).keyPath; }
     l_(range, dir) { return cursorList_(this.objectStore.st_, this.name, range, dir); }
-    get(k) { const s = this.objectStore; return s.transaction.req_(this, () => { const c = this.l_(k, 'next')[0]; return c ? JSON.parse(s.st_.rec.get(JSON.stringify(c.pk)).json) : undefined; }); }
+    get(k) { const s = this.objectStore; return s.transaction.req_(this, () => { const c = this.l_(k, 'next')[0]; return c ? dec_(s.st_.rec.get(JSON.stringify(c.pk)).json) : undefined; }); }
     getKey(k) { return this.objectStore.transaction.req_(this, () => this.l_(k, 'next')[0]?.pk); }
-    getAll(range, count) { const s = this.objectStore; return s.transaction.req_(this, () => this.l_(range, 'next').slice(0, count || undefined).map((c) => JSON.parse(s.st_.rec.get(JSON.stringify(c.pk)).json))); }
+    getAll(range, count) { const s = this.objectStore; return s.transaction.req_(this, () => this.l_(range, 'next').slice(0, count || undefined).map((c) => dec_(s.st_.rec.get(JSON.stringify(c.pk)).json))); }
     getAllKeys(range, count) { return this.objectStore.transaction.req_(this, () => this.l_(range, 'next').slice(0, count || undefined).map((c) => c.pk)); }
     count(range) { return this.objectStore.transaction.req_(this, () => this.l_(range, 'next').length); }
     openCursor(range, dir) { return cursor_(this.objectStore, this.name, range, dir, true, this); } openKeyCursor(range, dir) { return cursor_(this.objectStore, this.name, range, dir, false, this); } }
@@ -536,7 +619,7 @@ G.nxPickFile_ = (input) => { if (!/\.kireplay/i.test(String(input.accept || ''))
     const step = () => { list ||= cursorList_(st, ix, range, dir); i++; while (i < list.length && !st.rec.has(JSON.stringify(list[i].pk))) i++; if (i >= list.length) return null;
       const c = list[i], cur = { source, direction: dir, key: c.key, primaryKey: c.pk, request: req, continue: () => tx.req_(source, () => { req.result = step(); req.readyState = 'done'; fire_(req, 'success'); return Req_.again; }), advance: (n) => { i += n - 1; cur.continue(); },
         update: (v) => store.put(v, st.keyPath != null ? undefined : c.pk), delete: () => store.delete(c.pk) };
-      if (values) cur.value = JSON.parse(st.rec.get(JSON.stringify(c.pk)).json); return cur; };
+      if (values) cur.value = dec_(st.rec.get(JSON.stringify(c.pk)).json); return cur; };
     req = tx.req_(source, () => step()); return req; };
   class Db_ extends Ev_ { constructor(d) { super(); this.d = d; this.name = d.name; this.onversionchange = this.onclose = this.onabort = this.onerror = null; this.up_ = null; }
     get version() { return this.d.version; } get objectStoreNames() { return names_(this.d.stores); }
@@ -551,7 +634,7 @@ G.nxPickFile_ = (input) => { if (!/\.kireplay/i.test(String(input.accept || ''))
         tx.after_ = () => { db.up_ = null; r.transaction = null; r.readyState = 'done'; if (tx.error) { d.version = old; r.error = tx.error; fire_(r, 'error'); } else fire_(r, 'success'); };
         fire_(r, 'upgradeneeded', { oldVersion: old, newVersion: v }); });
       return r; },
-    deleteDatabase(name) { const r = new Req_(null, null); Promise.resolve().then(() => { dbs_.set(name, { name, version: 0, stores: new Map(), timer: 0 }); nx.write(file_(name), '{"version":0,"stores":[]}'); r.readyState = 'done'; fire_(r, 'success'); }); return r; },
+    deleteDatabase(name) { const r = new Req_(null, null); Promise.resolve().then(() => { const old = dbs_.get(name); dbs_.set(name, { name, version: 0, stores: new Map(), timer: 0 }); nx.write(file_(name), '{"version":0,"stores":[]}'); for (const f of nx.list(dir_(name)) || []) if (!f.dir) nx.remove(dir_(name) + f.name); if (old?.timer) clearTimeout(old.timer); r.readyState = 'done'; fire_(r, 'success'); }); return r; },
     databases: async () => [...dbs_.values()].filter((d) => d.version).map((d) => ({ name: d.name, version: d.version })), cmp: cmp_ };
 })();
 let here_ = new URL('http://switch/'); here_.search_ = !nx.query || nx.query[0] === '?' ? nx.query : '?' + nx.query;   // the query as given (test hooks may hold # or ?)
@@ -564,17 +647,62 @@ G.screen = { width: 1920, height: 1080 }; G.innerWidth = 1920; G.innerHeight = 1
 // the pad as a browser shows it: one snapshot object while its state stays the same, its timestamp the time it last changed
 // (the game asks several times a frame: input, the narrator's chords, the bug report's poll)
 const padDown_ = { pressed: true, touched: true, value: 1 }, padUp_ = { pressed: false, touched: false, value: 0 }; let padSnap_ = null;
-const gamepads = () => { const p = nx.pad(), w = p[0], o = padSnap_; if (!o || o.w_ !== w || o.axes[0] !== p[1] || o.axes[1] !== p[2] || o.axes[2] !== p[3] || o.axes[3] !== p[4]) {
-    padSnap_ = { id: 'Nintendo Switch (STANDARD GAMEPAD)', index: 0, connected: true, mapping: 'standard', timestamp: performance.now(), axes: [p[1], p[2], p[3], p[4]], buttons: Array.from({ length: 17 }, (_, i) => w >> i & 1 ? padDown_ : padUp_), vibrationActuator: null };
-    Object.defineProperty(padSnap_, 'w_', { value: w }); }
-  return [padSnap_, null, null, null]; };
+// a pad's snapshot, made again only when its buttons or sticks move (the game reads the pads several times a frame)
+const snap_ = (o, index, p, at) => { const w = p[at]; if (o && o.w_ === w && o.axes[0] === p[at + 1] && o.axes[1] === p[at + 2] && o.axes[2] === p[at + 3] && o.axes[3] === p[at + 4]) return o;
+  o = { id: 'Nintendo Switch (STANDARD GAMEPAD)', index, connected: true, mapping: 'standard', timestamp: performance.now(), axes: [p[at + 1], p[at + 2], p[at + 3], p[at + 4]], buttons: Array.from({ length: 17 }, (_, i) => w >> i & 1 ? padDown_ : padUp_), vibrationActuator: null };
+  Object.defineProperty(o, 'w_', { value: w }); return o; };
+// player 1: controller 1 or the console in handheld; player 2: a second controller, when there is one
+let padSnap2_ = null; const gamepads = () => { const p = nx.pad(); padSnap_ = snap_(padSnap_, 0, p, 0); padSnap2_ = p[10] ? snap_(padSnap2_, 1, p, 5) : null; return [padSnap_, padSnap2_, null, null]; };
 G.navigator = { userAgent: 'KI-Ultimate-NX', language: 'en-US', languages: ['en-US'], platform: 'Switch', hardwareConcurrency: 4, maxTouchPoints: 0, onLine: true, getGamepads: gamepads, clipboard: { writeText: async () => {} }, storage: { estimate: async () => ({}), persist: async () => false }, mediaSession: { setActionHandler: noop } };
 G.matchMedia = () => ({ matches: false, addEventListener: noop, removeEventListener: noop, addListener: noop }); G.getComputedStyle = (e, p) => G.computed_ ? G.computed_(e, p) : e?.style || new Style(); G.CSS = { escape: (s) => String(s), supports: () => false };
-G.getSelection = () => ({ removeAllRanges: noop }); G.alert = G.confirm = G.prompt = noop; G.open = () => null; G.scrollTo = noop; G.focus = noop; G.crypto = { getRandomValues: (a) => { if (a.byteLength > 65536) throw new DOMException('Too many random values asked for', 'QuotaExceededError'); new Uint8Array(a.buffer, a.byteOffset, a.byteLength).set(new Uint8Array(nx.random(a.byteLength))); return a; }, randomUUID: () => { const b = new Uint8Array(nx.random(16)); b[6] = b[6] & 15 | 64; b[8] = b[8] & 63 | 128; const h = [...b].map(x => x.toString(16).padStart(2, '0')).join(''); return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20); } }; G.structuredClone ||= (o) => JSON.parse(JSON.stringify(o));
+G.getSelection = () => ({ removeAllRanges: noop }); G.alert = G.prompt = noop;
+// confirm(question): the editors ask before throwing work away (Palette Studio: leave, delete a colour, another fighter; Voice
+// Banks: leave). A browser blocks on a yes / no box; here the Switch keyboard does, the question as its header (a one-character
+// box: the layout that shows it): OK is yes, B (cancel) no. On the PC, KI_KBD set means yes.
+G.confirm = (q) => { const t = String(q ?? '').replace(/\s+/g, ' ').trim(); return nx.keyboard(t.slice(0, 64), '', 1, 'OK (+): yes   B: no', t.length > 64 ? t.slice(64, 190) : 'OK (+) for yes, B for no') !== null; }; G.open = () => null; G.scrollTo = noop; G.focus = noop; G.crypto = { getRandomValues: (a) => { if (a.byteLength > 65536) throw new DOMException('Too many random values asked for', 'QuotaExceededError'); new Uint8Array(a.buffer, a.byteOffset, a.byteLength).set(new Uint8Array(nx.random(a.byteLength))); return a; }, randomUUID: () => { const b = new Uint8Array(nx.random(16)); b[6] = b[6] & 15 | 64; b[8] = b[8] & 63 | 128; const h = [...b].map(x => x.toString(16).padStart(2, '0')).join(''); return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20); } }; G.structuredClone ||= (o) => JSON.parse(JSON.stringify(o));
+// crypto.subtle, as much as the game uses (js/netplay/player-key.js: the leaderboard player key, kiu.playerKey): ECDSA on P-256
+// with SHA-256 and SHA-256 digests, in C (crypto.c). Keys are CryptoKey-like objects; their bytes are kept out of sight. With
+// the personal options (native/personal.js sets nxPersonal_: every cheat unlocked) nothing is signed, so that build posts no
+// scores and reports no rift results: the game then keeps its scores on the console, as it does without WebCrypto.
+(() => {
+  const NS = (m) => Promise.reject(new DOMException(m, 'NotSupportedError')), raw_ = new WeakMap();
+  const bytes = (d) => d instanceof ArrayBuffer ? new Uint8Array(d) : ArrayBuffer.isView(d) ? new Uint8Array(d.buffer, d.byteOffset, d.byteLength) : null;
+  const b64u = (b) => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const unb64u = (t) => { const s = atob(String(t).replace(/-/g, '+').replace(/_/g, '/')); return Uint8Array.from(s, (c) => c.charCodeAt(0)); };
+  const algName = (a) => String(typeof a === 'string' ? a : a?.name || '').toUpperCase();
+  const isP256 = (a) => algName(a) === 'ECDSA' && (a.namedCurve ?? 'P-256') === 'P-256';
+  const hashOf = (a) => algName(typeof a === 'object' && a.hash ? a.hash : 'SHA-256');
+  class CryptoKey { constructor(type, extractable, usages) { this.type = type; this.extractable = !!extractable; this.algorithm = { name: 'ECDSA', namedCurve: 'P-256' }; this.usages = [...usages]; } }
+  G.CryptoKey = CryptoKey;
+  const key = (type, ext, usages, k) => { const c = new CryptoKey(type, ext, usages); raw_.set(c, k); return c; };
+  const pubOf = (jwk) => { const x = unb64u(jwk.x), y = unb64u(jwk.y); if (x.length !== 32 || y.length !== 32) throw new DOMException('Not a P-256 key', 'DataError'); const p = new Uint8Array(65); p[0] = 4; p.set(x, 1); p.set(y, 33); return p; };
+  G.crypto.subtle = {
+    async digest(alg, data) { if (algName(alg) !== 'SHA-256') return NS('Only SHA-256 digests here'); return nx.sha256(bytes(data)); },
+    async generateKey(alg, ext, usages) { if (!isP256(alg)) return NS('Only ECDSA P-256 keys here'); const k = nx.ecGenerate(); if (!k) throw new DOMException('Could not make a key', 'OperationError');
+      const priv = new Uint8Array(k, 0, 32).slice(), pub = new Uint8Array(k, 32, 65).slice();
+      return { privateKey: key('private', ext, usages.filter((u) => u === 'sign'), { priv, pub }), publicKey: key('public', true, usages.filter((u) => u === 'verify'), { pub }) }; },
+    async importKey(format, data, alg, ext, usages) { if (!isP256(alg)) return NS('Only ECDSA P-256 keys here');
+      if (format === 'raw') { const p = bytes(data); if (!p || p.length !== 65 || p[0] !== 4) throw new DOMException('Not a P-256 public key', 'DataError'); return key('public', ext, usages, { pub: p.slice() }); }
+      if (format !== 'jwk') return NS('Key format ' + format + ' is not supported here');
+      if (data?.kty !== 'EC' || data.crv !== 'P-256') throw new DOMException('Not a P-256 key', 'DataError'); const pub = pubOf(data);
+      if (data.d === undefined) return key('public', ext, usages, { pub });
+      const priv = unb64u(data.d), check = priv.length === 32 && nx.ecPublic(priv); if (!check || b64u(check) !== b64u(pub)) throw new DOMException('The private key does not match', 'DataError');
+      return key('private', ext, usages, { priv, pub }); },
+    async exportKey(format, k) { const r = raw_.get(k); if (!r) throw new TypeError('Not a key'); if (!k.extractable) throw new DOMException('The key is not extractable', 'InvalidAccessError');
+      if (format === 'raw') { if (k.type !== 'public') throw new DOMException('Only public keys export raw', 'InvalidAccessError'); return r.pub.slice().buffer; }
+      if (format !== 'jwk') return NS('Key format ' + format + ' is not supported here');
+      const j = { kty: 'EC', crv: 'P-256', x: b64u(r.pub.subarray(1, 33)), y: b64u(r.pub.subarray(33, 65)), ext: true, key_ops: [...k.usages] }; if (k.type === 'private') j.d = b64u(r.priv); return j; },
+    async sign(alg, k, data) { if (globalThis.nxPersonal_) throw new DOMException('This build does not sign (personal options)', 'NotAllowedError');
+      if (algName(alg) !== 'ECDSA' || hashOf(alg) !== 'SHA-256') return NS('Only ECDSA with SHA-256 here'); const r = raw_.get(k);
+      if (!r?.priv || !k.usages.includes('sign')) throw new DOMException('The key cannot sign', 'InvalidAccessError'); const s = nx.ecSign(r.priv, bytes(data)); if (!s) throw new DOMException('Signing failed', 'OperationError'); return s; },
+    async verify(alg, k, sig, data) { if (algName(alg) !== 'ECDSA' || hashOf(alg) !== 'SHA-256') return NS('Only ECDSA with SHA-256 here'); const r = raw_.get(k);
+      if (!r) throw new TypeError('Not a key'); const sb = bytes(sig); return !!(sb && sb.length === 64 && nx.ecVerify(r.pub, bytes(data), sb)); },
+  };
+})();
 G.Worker = class extends EventTarget_ { postMessage() {} terminate() {} }; G.BroadcastChannel = class extends EventTarget_ { postMessage() {} close() {} }; G.SpeechSynthesisUtterance = class {}; G.speechSynthesis = { speak: noop, cancel: noop, getVoices: () => [] }; G.FontFace = class { load() { return Promise.resolve(this); } };
 
 class Template extends Element_ { constructor() { super('template'); this.f_ = new Fragment(); } get content() { return this.f_; } get innerHTML() { return this.f_.innerHTML; } set innerHTML(v) { this.f_.innerHTML = v; } }
-const make = (t) => t === 'template' ? new Template() : t === 'canvas' ? new Canvas() : t === 'img' ? new Image_() : t === 'audio' || t === 'video' ? new Media(t) : t === 'option' ? new Option_(t) : new Element_(t);
+const make = (t) => t === 'template' ? new Template() : t === 'canvas' ? new Canvas() : t === 'img' ? new Image_() : t === 'audio' || t === 'video' ? new Media(t) : t === 'option' ? new Option_(t) : t === 'select' ? new Select_(t) : new Element_(t);
 const doc = G.document = Object.assign(new Element_('#document'), { baseURI: 'http://switch/', createElement: (t) => make(String(t).toLowerCase()), createElementNS: (_, t) => make(t), createTextNode: (s) => new Text_(s), createDocumentFragment: () => new Fragment(), getElementById: (id) => doc.querySelector('#' + id), hidden: false, visibilityState: 'visible', readyState: 'complete', cookie: '', title: '', fullscreenElement: null, hasFocus: () => true, execCommand: noop, fonts: Object.assign(new EventTarget_(), { ready: Promise.resolve(), check: (f) => fontOf(f).own, load: async () => [], add: noop, [Symbol.iterator]: function* () {} }), exitFullscreen: async () => {}, pictureInPictureElement: null });
 // TreeWalker (i18n.js): firstChild / nextSibling order under root; whatToShow leaves a node out but not its children, FILTER_REJECT drops the subtree
 G.NodeFilter = { FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3, SHOW_ALL: 0xFFFFFFFF, SHOW_ELEMENT: 1, SHOW_TEXT: 4, SHOW_COMMENT: 0x80, SHOW_DOCUMENT: 0x100, SHOW_DOCUMENT_FRAGMENT: 0x400 };

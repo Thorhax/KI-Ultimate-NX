@@ -106,6 +106,30 @@ function clipPic(im, W, H) {
   d.data.set(px.length === d.data.length ? px : px.subarray(0, d.data.length)); nx.feather(d.data, w, h, fx, fy);   // the alpha in C: a JS loop over the pixels cost ~10 ms a frame
   clipTex.set(u, c = { t: gl.texture(d), w, h, k, ox, oy }); if (clipTex.size > 400) { const [key, o] = clipTex.entries().next().value; gl.free(o.t); clipTex.delete(key); } return c; }
 function feathered(p, X, Y, W, H) { gl.draw(p.t, X, Y, W, H, { sx: p.ox / p.k, sy: p.oy / p.k, sw: W / p.k, sh: H / p.k, filter: true }); }
+// the Blitz code entry (js/ui/blitz.js Entry: Local Versus with Blitz Codes on, Survival) as its page panels show it, from
+// the entry's own state: per human side BLITZ CODE, three portrait slots (Light / Medium / Heavy), the code they make and its
+// banner; ENTER CODES and the seconds left under the clips. The page's panels sit in the VS screen, which this card replaces.
+const GOLD = '#ffcf5a', MINT = '#7dffb0', CREAM = '#f3e6c8';
+function frame(x, y, w, h, b, c) { rect(x, y, w, b, c); rect(x, y + h - b, w, b, c); rect(x, y + b, b, h - 2 * b, c); rect(x + w - b, y + b, b, h - 2 * b, c); }
+function blitzCard(t, X) {
+  const e = t.blitzEntry; if (!e?.panels || !globalThis.KIBlitz) return; const open = e.open;
+  for (let i = 0; i < 2; i++) { if (!e.players[i] || !e.panels[i]) continue; const cx = X + (i ? 1080 : 360), code = KIBlitz.match(e.picks[i]), S = 118, G = 18, x0 = cx - (3 * S + 2 * G) / 2, y0 = 1080 * .91 - 236 - 40;   // 40 up from the page's place: the code's line clears the loading line under it
+    text('BLITZ CODE', cx, y0 + 18, 30, { align: 'center', color: GOLD, shadow: '#000', dx: 0, dy: 3 });
+    const border = !open ? rgb('#7a6a40') : code ? rgb(MINT) : rgb(GOLD), sy = y0 + 46;
+    for (let j = 0; j < 3; j++) { const x = x0 + j * (S + G), c = e.list[e.picks[i][j]], p = c && pic(c.portraitUrl); rect(x, sy, S, S, [0, 0, 0, 1]);
+      if (p) { const inner = S - 8, k = inner * 1.25 / p.w, H = p.h * k, ox = (inner * 1.25 - inner) / 2, oy = Math.max(0, (H - inner) * .3); gl.draw(p.t, x + 4, sy + 4 + Math.max(0, (inner - H) * .3), inner, Math.min(inner, H), { sx: ox / k, sy: oy / k, sw: inner / k, sh: Math.min(inner, H) / k, filter: true }); }
+      frame(x, sy, S, S, 4, border); text(['Light', 'Medium', 'Heavy'][j], x + S / 2, sy + S + 16, 17, { align: 'center', color: CREAM, dx: 0, dy: 2 }); }
+    if (code) { text(code.name.toUpperCase(), cx, sy + S + 50, 32, { align: 'center', color: MINT, shadow: '#000', dx: 0, dy: 3 }); text(String(code.info || '').slice(0, 70), cx, sy + S + 76, 18, { align: 'center', color: CREAM, dx: 0, dy: 2 });
+      const nm = code.name.toUpperCase(), w = Math.max(textTex(nm, 30).adv, textTex('CODE ENTERED', 16).adv) + 44, by = y0 - 8 - 64; rect(cx - w / 2, by, w, 64, rgb('#04140b'), .87); frame(cx - w / 2, by, w, 64, 3, rgb(MINT));
+      text('CODE ENTERED', cx, by + 16, 16, { align: 'center', color: MINT, dx: 0, dy: 0 }); text(nm, cx, by + 42, 30, { align: 'center', color: '#eafff2', shadow: '#000', dx: 0, dy: 3 }); } }
+  if (open) text('ENTER CODES · ' + Math.max(0, Math.ceil((e.ends - performance.now()) / 1000)), 960, 1050, 26, { align: 'center', color: CREAM, dx: 0, dy: 3 }); }
+// the codes in effect over the fight's opening (blitz.js toast: 3.2 s, in at 10%, out over the last 25%)
+const toasts = new WeakMap();
+// blitz.js appends it to the fight's root: only the root's own children are looked at (querySelector searched the whole fight
+// page every frame for a toast that is nearly never there: 3.5 ms a frame on the Switch)
+function blitzToast(t) { let el = null; for (const c of t.root.childNodes) if (c.className === 'blitz-toast') { el = c; break; } if (!el) return; let t0 = toasts.get(el); if (t0 === undefined) toasts.set(el, t0 = performance.now()); const u = (performance.now() - t0) / 3200; if (u >= 1) return;
+  const a = u < .1 ? u / .1 : u > .75 ? (1 - u) / .25 : 1, lines = el.innerHTML.split(/<br\s*\/?>/i).map((l) => l.replace(/<[^>]*>/g, '').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"'));
+  lines.forEach((l, i) => text(l, 960, 1080 * .21 + 30 + i * 50, 40, { align: 'center', color: MINT, shadow: '#000', dx: 0, dy: 3, alpha: a })); }
 function vsCard(t) {
   const v = t.vsLoading, n = (i) => t.pick[i].char, X = 240;
   rect(240, 0, 1440, 1080, [.02, .012, .03, 1]);
@@ -116,6 +140,7 @@ function vsCard(t) {
     text('Killer Instinct' + (n(i).game === 2 ? ' 2' : ''), x + 270, 28 + 100, 22, { align: 'center', color: '#c9a24a', dx: 0, dy: 0 }); }
   text('VS', 960, 506, 160, { align: 'center', color: '#f4c54a', shadow: '#000', dx: 0, dy: 6, font: 'KIArcade' });
   const logo = pic('img/ultimate.png'); if (logo) { const w = 170, h = w * logo.h / logo.w, c = Math.cos(clock / 60 / 3.2 * Math.PI * 2), x = 1680 - 24 - w, y = 1080 - 30 - h; if (Math.abs(c) > .02) gl.draw(logo.t, x + w / 2 - w * Math.abs(c) / 2, y, w * Math.abs(c), h, { flip: c < 0, filter: true }); }
+  blitzCard(t, X);
   const s = v?.querySelector('.texture-load-status')?.textContent || t.loadBar?.textContent || 'Loading…', m = /(\d+)\s*\/\s*(\d+)/.exec(s), bar = v?.querySelector('.lb i'), wp = bar ? num(bar.style.width, -1) : -1;
   text(s.replace(/\s*·?\s*\d+\s*\/\s*\d+/, ''), 960, 1080 - 80 - 18, 28, { align: 'center', color: '#cfe0f0' }); rect(640, 1080 - 56 - 8, 640, 8, rgb('#1b2740'));
   const f = wp >= 0 ? wp / 100 : m ? m[1] / Math.max(1, m[2]) : 0; if (f > 0) rect(640, 1080 - 56 - 8, 640 * Math.min(1, f), 8, rgb('#7ad0ff')); }
@@ -127,6 +152,7 @@ function hud(t) {
   side(t, 0); side(t, 1); text(t.world.training ? 'Training' : String(m.seconds), 960, 79, t.world.training ? 30 : 52, { align: 'center', dx: 2, dy: 2 });
   if (t.readyEl && !t.readyEl.hidden) { metal(t.readyWord, t.readyLetters, 170, num(t.readyEl.style.getPropertyValue('--flash')), false); }
   if (t.titleEl && !t.titleEl.hidden && t.titleSpan) metal(t.titleWord, [t.titleSpan], 320, num(t.titleEl.style.getPropertyValue('--flash')), true);
+  blitzToast(t);   // over READY, as the page has it (z-index 30 over 20)
   const b = t.root.querySelector('.nt-banner'); if (b && !b.hidden) { const c = b.querySelector('canvas'), low = b.className.includes('nt-banner-low'); if (c) { const w = num(c.style.width, c.width), h = num(c.style.height, c.height); gl.draw(canvasTex(c), 960 - w / 2, low ? 842 - h : 367, w, h, { filter: true }); } else text(b.textContent, 960, low ? 800 : 410, 72, { align: 'center', color: '#fff0bf', font: 'KIArcade', dx: 4, dy: 4, shadow: '#631d22' }); }
   if (m.paused && !t.menu) { rect(240, 0, 1440, 1080, [0, 0, 0, 1], .5); text('PAUSED', 960, 520, 84, { align: 'center', font: 'KIArcade', color: '#fff0bf', dx: 4, dy: 4 }); }
   const al = t.root.querySelector('.nt-alert'); if (al && !al.hidden) text(al.textContent.slice(0, 90), 960, 1000, 26, { align: 'center', color: '#ff9a8a' });
