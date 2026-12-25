@@ -188,6 +188,41 @@
   // the pips back with querySelectorAll, which parses that HTML: 4 ms a frame on the Switch in a Spinal fight (44 -> 54 fps).
   // The game hands hud.js what it built them from instead; the HTML is still set, and never parsed in a fight. ?pipsdom: as before
   if (!/pipsdom/.test(nx.query)) (PATCH['js/game/native-test.js'] ||= []).push(["const key=game+':'+(pips?pips.count+'/'+pips.max:'')+':'", "p.pipsNx_=pips?{count:pips.count,max:pips.max,spinal,skullURL}:null;const key=game+':'+(pips?pips.count+'/'+pips.max:'')+':'"]);
+  // world.context(i): a fresh 57-field object for every fighter, projectile and effect, ~13 a world step (17 us each on the PC).
+  // The same object, made cheaper: its six callbacks are made once per world and side (kept in a WeakMap, not on the world,
+  // so a copy of a world never shares them); movementLocked / roundTransition loop over the two fighters instead of
+  // slice().some(); no throwaway {} for the spreads. ?ctxold: as the game does it
+  if (!/ctxold/.test(nx.query)) {
+    const fns_ = new WeakMap(); globalThis.__nxE0 = Object.freeze({});
+    globalThis.__nxCtxFns = (w, side) => { let m = fns_.get(w); if (!m) fns_.set(w, m = new Map()); let f = m.get(side); if (!f) m.set(side, f = {
+      random: () => w.random(), randomState: () => w.seed,
+      spawn: (a) => { globalThis.KINativeProjectileRules?.tag(a, w.actors[side]); if (w.options.onFighterCue) a.cueMove = w.actors[side]?.cueMove; const slot = w.projectiles.add(a); globalThis.KINativeSantaOrchid?.projectile(w, a); return slot; },
+      checkKO: (index) => w.checkKO(index), onProjectileError: (index, error) => { w.errors[side] = 'Actor ' + index + ': ' + String(error.message || error); }, onEvents: (events) => w.emit(events) }); return f; };
+    (PATCH['js/engine/native-world.js'] ||= []).push(
+      ["movementLocked(){return !this.training&&(this.match.phase==='intro'||this.actors.slice(0,2).some((a,i)=>a.read(0x8F)&&!a.read(0x54,2)&&(a.defeatedDown||this.match.knockedOut[i])));}",
+       "movementLocked(){if(this.training)return false;if(this.match.phase==='intro')return true;const L=this.actors,n=L.length<2?L.length:2;for(let i=0;i<n;i++){const a=L[i];if(a.read(0x8F)&&!a.read(0x54,2)&&(a.defeatedDown||this.match.knockedOut[i]))return true;}return false;}"],
+      ["roundTransition(){return !this.training&&(this.match.phase==='bar-break'||this.actors.slice(0,2).some(a=>!a.read(0x8F)&&!a.read(0x54,2)));}",
+       "roundTransition(){if(this.training)return false;if(this.match.phase==='bar-break')return true;const L=this.actors,n=L.length<2?L.length:2;for(let i=0;i<n;i++){const a=L[i];if(!a.read(0x8F)&&!a.read(0x54,2))return true;}return false;}"],
+      ["threat=this.actors[actor.read(0x5E)-1];", "threat=this.actors[actor.read(0x5E)-1],F_=__nxCtxFns(this,side);"],
+      [":{}),hitstop:", ":__nxE0),hitstop:"], ["edge||0)*256}:{}),", "edge||0)*256}:__nxE0),"],
+      ["roundEnded:!this.training&&['finish','over'].includes(this.match.phase)", "roundEnded:!this.training&&(this.match.phase==='finish'||this.match.phase==='over')"],
+      ["random:()=>this.random(),randomState:()=>this.seed,spawn:a=>{globalThis.KINativeProjectileRules?.tag(a,this.actors[side]);if(this.options.onFighterCue)a.cueMove=this.actors[side]?.cueMove;const slot=this.projectiles.add(a);globalThis.KINativeSantaOrchid?.projectile(this,a);return slot;},checkKO:index=>this.checkKO(index),",
+       "random:F_.random,randomState:F_.randomState,spawn:F_.spawn,checkKO:F_.checkKO,"],
+      ["onProjectileError:(index,error)=>{this.errors[side]='Actor '+index+': '+String(error.message||error);},onArtStream:this.options.onArtStream,onEvents:events=>this.emit(events)};",
+       "onProjectileError:F_.onProjectileError,onArtStream:this.options.onArtStream,onEvents:F_.onEvents};"]); }
+  // KI2 stage actors (native-stage-actors-ki2.js step): each step looked up slots 2-39 one by one with state.actors.find, and the
+  // draw list made an array per actor to test its type. A slot index instead (kept per actor list in a WeakMap, rebuilt when the
+  // list grows: actors are only ever pushed; a stale hit falls back to find) and plain comparisons. ?propsold: as the game does it
+  if (!/propsold/.test(nx.query)) (PATCH['js/engine/native-stage-actors-ki2.js'] ||= []).push(
+    ["  function step(state,context={}){", "  const slotMaps_=new WeakMap(),notCtl_=t=>t!==0x24&&t!==0x34&&t!==0x37,bySlot_=(state,slot)=>{const L=state.actors;let m=slotMaps_.get(L);if(!m||m.n!==L.length){m={n:L.length,a:[]};for(let i=0;i<L.length;i++){const x=L[i];if(m.a[x.slot]===undefined)m.a[x.slot]=i;}slotMaps_.set(L,m);}const i=m.a[slot];if(i===undefined)return undefined;const x=L[i];if(x&&x.slot===slot)return x;slotMaps_.delete(L);return L.find(a=>a.slot===slot);};  function step(state,context={}){"],
+    ["const a=state.actors.find(a=>a.slot===slot);", "const a=bySlot_(state,slot);"],
+    ["      a=state.actors.find(a=>a.slot===slot);", "      a=bySlot_(state,slot);"],
+    ["const next=state.actors.find(b=>b.slot===a.slot+1);", "const next=bySlot_(state,a.slot+1);"],
+    ["![0x24,0x34,0x37].includes(read(a,0))", "notCtl_(read(a,0))"]);
+  // Fulgore's eye laser (js/render/native-beams.js): its 320 x 240 picture goes to RGBA natively instead of 76,800 pixels in script each
+  // frame it shows (20 ms on a PC, about 55 on the Switch: the Museum's 90 ms frames were his beam). Same values; empty pixels stay
+  // clear. ?beamjs: as the game does it
+  if (!/beamjs/.test(nx.query)) (PATCH['js/render/native-beams.js'] ||= []).push(['const rgba=this.image.data;for(let i=0;i<this.pixels.length;i++){const c=this.pixels[i],p=i*4;rgba[p]=(c&31)*255/31;rgba[p+1]=((c>>>5)&31)*255/31;rgba[p+2]=((c>>>10)&31)*255/31;rgba[p+3]=c?255:0;}', 'nx.rgb555(this.pixels,this.image.data,1);']);
   // a widescreen fight (Options > Display > Widescreen): the desert's heat (the haze, its warm veil and the rising bands) covered only
   // the 4:3 middle of the 16:9 stage, leaving a seam at each 4:3 edge. Here it spans the whole stage, as the stage picture does. ?heat43: as the game draws it
   if (!/heat43/.test(nx.query)) (PATCH['js/game/native-test.js'] ||= []).push(["if(type==='heat'){", "if(type==='heat'){if(this.stage?.hasSides?.()&&v[2]<1920)v=[0,v[1],1920,v[3]];"]);

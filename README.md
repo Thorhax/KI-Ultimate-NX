@@ -29,6 +29,12 @@ generates `out/arc_ki1.c` / `out/arc_ki2.c` from your own data build, so the NRO
 - fight HUD (`js/hud.js`): the shadow pips and Spinal's skulls come from the values the game builds their HTML from, so
   that HTML is never parsed in a fight (Spinal's skulls changed it every 4 frames: 42-44 fps on the Switch, now 54-58);
   `?pipsdom` reads them back from the page as before
+- fight script (`js/boot.js` patches, each with a flag that turns it off): the fighters' per-step context reuses its
+  functions instead of making new closures each call (`?ctxold`; 17% less time on the Switch), and the KI2 stage actors
+  find each other by slot through an index instead of searching the list (`?propsold`; the Museum's 0.96 to 0.51 ms a
+  step). The fight itself is unchanged: the same state hash either way. KI2 Fulgore's eye laser turns
+  its 320 x 240 picture into RGBA in C instead of 76,800 pixels in script each frame (`?beamjs`): that was the Museum's
+  90 ms frames
 - `pack.py`, `sky.py`, `bake.py` - build the game pack, KI2 skies and baked art
 - `rig/`, `sync.py`, `go.sh`, `quit.sh` - dev-console scripts (FTP login is read from a separate rig.env, never stored here)
 - `third/` - QuickJS-ng (MIT), stb_image / stb_truetype / stb_vorbis (public domain / MIT), dr_wav / dr_flac / dr_mp3 (public domain / MIT-0)

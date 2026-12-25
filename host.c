@@ -420,10 +420,10 @@ static JSValue js_unmultiply(JSContext *c, JSValueConst t, int n, JSValueConst *
     for (size_t i = 0; i + 3 < a; i += 4) { int q = s[i + 3]; if (q == 255) memcpy(d + i, s + i, 4); else if (q) { for (int k = 0; k < 3; k++) { int x = (s[i + k] * 255 + q / 2) / q; d[i + k] = x > 255 ? 255 : x; } d[i + 3] = q; } } return JS_UNDEFINED; }
 
 // ---- the game's whole-picture loops (320x240 arcade pixels), done here for js/overrides.js ----
-static JSValue js_rgb555(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // rgb555(u16 pixels, rgba): opaque
+static JSValue js_rgb555(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // rgb555(u16 pixels, rgba[, clear]): opaque; clear: 0 pixels clear (alpha 0)
     size_t a, b; uint16_t *s = (uint16_t *)bytes_of(c, v[0], &a); uint8_t *d = bytes_of(c, v[1], &b); if (!s || !d) return JS_UNDEFINED;
     static uint8_t five[32]; if (!five[31]) for (int i = 0; i < 32; i++) five[i] = (uint8_t)lrint(i * 255 / 31.0);
-    size_t m = a / 2 < b / 4 ? a / 2 : b / 4; for (size_t i = 0; i < m; i++, d += 4) { unsigned x = s[i]; d[0] = five[x & 31]; d[1] = five[x >> 5 & 31]; d[2] = five[x >> 10 & 31]; d[3] = 255; } return JS_UNDEFINED; }
+    size_t m = a / 2 < b / 4 ? a / 2 : b / 4; bool clr = n > 2 && JS_ToBool(c, v[2]); for (size_t i = 0; i < m; i++, d += 4) { unsigned x = s[i]; d[0] = five[x & 31]; d[1] = five[x >> 5 & 31]; d[2] = five[x >> 10 & 31]; d[3] = clr && !x ? 0 : 255; } return JS_UNDEFINED; }
 static JSValue js_motion(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // motion(this view's u16, the one before, i8 row shifts): undo the xor (native-stage-motion.js decode)
     size_t a; uint16_t *p = (uint16_t *)bytes_of(c, v[0], &a), *q = (uint16_t *)bytes_of(c, v[1], &a); int8_t *r = (int8_t *)bytes_of(c, v[2], &a); if (!p || !q || !r) return JS_UNDEFINED;
     for (int y = 0; y < 240; y++) for (int x = 0; x < 320; x++) { int e = x - r[y]; if (e >= 0 && e < 320) p[y * 320 + x] ^= q[y * 320 + e]; } return JS_UNDEFINED; }
