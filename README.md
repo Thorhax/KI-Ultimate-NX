@@ -23,6 +23,9 @@ generates `out/arc_ki1.c` / `out/arc_ki2.c` from your own data build, so the NRO
   `capture/NAME.<part>.mjpg` with `NAME.idx` (when each picture is shown), and the sound is mixed in step into `NAME.wav`.
   The game's clock leaves the recording time out, so the files play at full speed while the console runs at about a third
   of it
+- display: Options > Display > Overlays (scanlines / CRT) is drawn over everything, fights included, but is off unless
+  chosen (`kiu.videoEffect.nx`: the Switch's LCD and HD screens want the clear picture). The desert's heat spans the whole
+  widescreen picture and its rising bands have soft edges; `?novfx`, `?heat43`, `?hardbands` give the game's own drawing
 - `pack.py`, `sky.py`, `bake.py` - build the game pack, KI2 skies and baked art
 - `rig/`, `sync.py`, `go.sh`, `quit.sh` - dev-console scripts (FTP login is read from a separate rig.env, never stored here)
 - `third/` - QuickJS-ng (MIT), stb_image / stb_truetype / stb_vorbis (public domain / MIT), dr_wav / dr_flac / dr_mp3 (public domain / MIT-0)
