@@ -439,6 +439,7 @@
   const err = document.getElementById('err'); let shown = '', was = '';
   // a fight draws its own HUD (hud.js); of the page only the menus and the result screen over it are painted
   const overlays = (t) => { if (!t.loadingComplete) return null; const m = t.menu, o = []; if (t.postFight && !t.postFight.hidden) o.push(t.postFight); if (m) { for (const k of m.menus || [m]) if (k?.el) o.push(k.el); for (const l of m.lanes || []) if (l?.entry?.el) o.push(l.entry.el); } return o.length ? o : null; };
+  globalThis.pageOverlays_ = () => { const sc = globalThis.__app?.screen; return typeof KINativeTest !== 'undefined' && sc instanceof KINativeTest && sc.loadingComplete ? overlays(sc) || [] : null; };   // for paint.js layoutFor
   // the menus' shared DCS boards keep on each channel the panning of the last clip it played (a fighter's place: the fight it came
   // from, until another clip plays there), and the narrator the last menu it read: at each change to a screen that is not a
   // fight, the boards' panning is let go (a clip still sounding keeps where it is) and so are menus no longer shown. ?keepold
