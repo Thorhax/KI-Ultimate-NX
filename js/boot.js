@@ -329,6 +329,10 @@
   let patchMs_ = 0, patchN_ = 0, runMs_ = 0; globalThis.startLog_ = () => nx.print(`start: ${patchN_} patched scripts read and patched, all patched ones ${patchMs_.toFixed(0)} ms; game scripts run in ${runMs_.toFixed(0)} ms`);
   const run = (name) => { const t0 = nx.now(); try { return run0(name); } finally { runMs_ += nx.now() - t0; } };
   // a patched script is kept compiled by its file and patches (all fitting), so later starts neither read nor patch it
+  // the ES modules the 3D scenes import (three.js): their text with the patches for them (host.c mod_load asks)
+  globalThis.nxPatch_ = (name, from, to) => (PATCH[name] ||= []).push([from, to]);   // for the port's other files (webgl.js: three.js)
+  globalThis.nxModuleSource_ = (name) => { const b = nx.read(name); if (!b) return null; let src = nx.text(b);
+    for (const [x, y] of PATCH[name] || []) { if (src.split(x).length !== 2) nx.print('ERROR patch does not fit ' + name + ': ' + x); src = src.replace(x, () => y); } return src; };
   const run0 = (name) => { const list = PATCH[name]; if (!list) return nx.run(name); const t0 = nx.now(), key = list.map(([a, b]) => a.length + ':' + b.length + ':' + a + b).join('\n');
     if (nx.run(name, null, key)) { patchMs_ += nx.now() - t0; return true; } let src = nx.text(nx.read(name)), fit = true;
     for (const [a, b] of list) { if (src.split(a).length !== 2) { fit = false; nx.print('ERROR patch does not fit ' + name + ' (' + (src.split(a).length - 1) + ' times): ' + a); } src = src.replace(a, () => b); }
@@ -339,7 +343,7 @@
   const art = {}, ti = nx.read('native/art/title.json'); if (ti && !/&bake/.test(nx.query)) { const all = JSON.parse(nx.text(ti)); let left = all.length; globalThis.titleReady_ = Promise.all(all.map((k) => readAsync_(`native/art/title/${k}.png`).then(decodeImage_).then((b) => { art[k] = { bitmap_: b, width: b.width, height: b.height, naturalWidth: b.width, naturalHeight: b.height }; left--; }))); globalThis.titleArt_ = () => left ? null : art; }
   if (/&skycheck/.test(nx.query)) { let n = 0, bad = 0; globalThis.skyCheck_ = (a, b) => { n++; for (let i = 0; i < b.length; i++) if (a[i] !== b[i]) { bad++; break; } if (n % 60 === 0) nx.print(`skies compared: ${n}, different: ${bad}`); }; }
   globalThis.metalKey_ = (src) => /title_(\w+)\.png/.exec(src || '')?.[1]; globalThis.metal_ = (key, make) => { const l = metals[key]; if (!l?.ok) { if (key && index) nx.print('making ' + key); return make(); } return l.map((m) => { const c = document.createElement('canvas'); c.width = m.w; c.height = m.h; c.pixels.set(pixelsOf_(m.b)); c.style.width = m.sw; c.style.height = m.sh; c.dataset.overlap = m.overlap; if (m.cls) c.className = m.cls; return c; }); };
-  stT_('stages.js, metal and title art'); nx.run('native/page.js'); stT_('page.js'); nx.run('native/paint.js'); stT_('paint.js'); nx.run('native/touch.js');
+  stT_('stages.js, metal and title art'); nx.run('native/page.js'); stT_('page.js'); nx.run('native/paint.js'); stT_('paint.js'); nx.run('native/touch.js'); nx.run('native/webgl.js');
   const t = nx.now(); let n = 0;
   // the translation tables (js/data/strings-*.js) wait while the language is English: i18n.js dict() / patterns() and the
   // narrator's phrase export run them, in their order, the first time they are needed (?nolazystrings: at start as before)

@@ -33,13 +33,13 @@ let frameNo_ = 0, sliceF_ = -1, sliceEnd_ = 0; const noSlice_ = /noslice/.test(n
 G.nxSlice_ = async (ms) => { await new Promise((r) => setTimeout(r, 0));
   for (;;) { if (noSlice_ || G.__app?.screen?.loadingComplete === false) return nx.now() + ms; if (frameNo_ !== sliceF_) { sliceF_ = frameNo_; sliceEnd_ = nx.now() + ms; }
     if (nx.now() < sliceEnd_) return sliceEnd_; await new Promise((r) => G.requestAnimationFrame(r)); } };
-G.frame_ = () => {
+G.frame_ = () => { G.nxWebGLFrame_?.();
   const now = nx.now(); frameNo_++;
   nx.decoded(finished); audioFrame(); netPoll_(); G.touchFrame_?.();
   G.timers_();
   const list = frames; frames = []; const at = performance.now(); for (const f of list) guard(f.f, at);
   if (pendingRejections.size) { for (const r of pendingRejections.values()) console.error('Unhandled rejection:', r); pendingRejections.clear(); }
-  frameNo++; G.eachFrame_?.(frameNo); if (nx.maxFrames && frameNo >= nx.maxFrames) nx.quit();
+  G.nxFrame_ = ++frameNo; G.eachFrame_?.(frameNo); if (nx.maxFrames && frameNo >= nx.maxFrames) nx.quit();
 };
 
 // ---- events ----
@@ -257,6 +257,8 @@ function svgPath(P, d) { let i = 0, c = '', x = 0, y = 0, sx = 0, sy = 0, lx = 0
     if (C === 'M') { x = o + n(); y = p + n(); P.moveTo(x, y); sx = x; sy = y; c = r ? 'l' : 'L'; } else if (C === 'L') { x = o + n(); y = p + n(); P.lineTo(x, y); } else if (C === 'H') { x = o + n(); P.lineTo(x, y); } else if (C === 'V') { y = p + n(); P.lineTo(x, y); } else if (C === 'C' || C === 'S') { let a, b; if (C === 'C') { a = o + n(); b = p + n(); } else { a = 2 * x - lx; b = 2 * y - ly; } const e = o + n(), f = p + n(), X = o + n(), Y = p + n(); P.bezierCurveTo(a, b, e, f, X, Y); lx = e; ly = f; x = X; y = Y; continue; } else if (C === 'Q' || C === 'T') { let a, b; if (C === 'Q') { a = o + n(); b = p + n(); } else { a = 2 * x - lx; b = 2 * y - ly; } const X = o + n(), Y = p + n(); P.quadraticCurveTo(a, b, X, Y); lx = a; ly = b; x = X; y = Y; continue; }
     else if (C === 'A') { let rx = Math.abs(n()), ry = Math.abs(n()); const ph = n() * Math.PI / 180, big = flag(), sw = flag(), X = o + n(), Y = p + n(), cp = Math.cos(ph), sp = Math.sin(ph), dx = (x - X) / 2, dy = (y - Y) / 2, a = cp * dx + sp * dy, b = -sp * dx + cp * dy; const L = a * a / (rx * rx) + b * b / (ry * ry); if (L > 1) { rx *= Math.sqrt(L); ry *= Math.sqrt(L); } let q = Math.sqrt(Math.max(0, (rx * rx * ry * ry - rx * rx * b * b - ry * ry * a * a) / (rx * rx * b * b + ry * ry * a * a))) || 0; if (big === sw) q = -q; const u = q * rx * b / ry, v = -q * ry * a / rx, t0 = Math.atan2((b - v) / ry, (a - u) / rx), t1 = Math.atan2((-b - v) / ry, (-a - u) / rx); let dt = t1 - t0; if (sw && dt < 0) dt += 2 * Math.PI; if (!sw && dt > 0) dt -= 2 * Math.PI; const cx = cp * u - sp * v + (x + X) / 2, cy = sp * u + cp * v + (y + Y) / 2, N = Math.max(4, Math.ceil(Math.abs(dt) * 6)); for (let k = 1; k <= N; k++) { const t = t0 + dt * k / N, e = rx * Math.cos(t), f = ry * Math.sin(t); P.lineTo(cx + cp * e - sp * f, cy + sp * e + cp * f); } x = X; y = Y; } else break; lx = x; ly = y; } }
 const JOIN = { miter: 0, round: 1, bevel: 2 }, CAP = { butt: 0, round: 1, square: 2 }, KEPT = ['fillStyle', 'strokeStyle', 'globalAlpha', 'globalCompositeOperation', 'font', 'lineWidth', 'lineJoin', 'lineCap', 'dash', 'shadowColor', 'shadowBlur', 'shadowOffsetX', 'shadowOffsetY', 'filter', 'textAlign', 'textBaseline', 'letterSpacing', 'imageSmoothingEnabled', 'mask'];
+const x0_ = (t, n, sx, sy, sw, sh, x, y, w, h, iw, ih, c) => !t.mask && (t.filter === 'none' || !t.filter) && t.globalAlpha === 1 && (t.op === 0 || t.globalCompositeOperation === 'copy') && t.shadowBlur === 0
+  && !sx && !sy && sw === iw && sh === ih && !x && !y && w === c.width_ && h === c.height_ && iw === c.width_ && ih === c.height_;
 class Context2D { constructor(c) { this.canvas = c; this.reset(); }
   reset() { this.fillStyle = '#000'; this.strokeStyle = '#000'; this.globalAlpha = 1; this.globalCompositeOperation = 'source-over'; this.font = '10px sans'; this.lineWidth = 1; this.lineJoin = 'miter'; this.lineCap = 'butt'; this.dash = null; this.shadowColor = '#0000'; this.shadowBlur = this.shadowOffsetX = this.shadowOffsetY = 0; this.filter = 'none'; this.textAlign = 'start'; this.textBaseline = 'alphabetic'; this.letterSpacing = '0px'; this.imageSmoothingEnabled = true; this.mask = null; this.m = [1, 0, 0, 1, 0, 0]; this.stack = []; this.path = new Path(); }
   save() { const s = { m: this.m.slice() }; for (const k of KEPT) s[k] = this[k]; this.stack.push(s); } restore() { const s = this.stack.pop(); if (s) Object.assign(this, s); }
@@ -289,6 +291,9 @@ class Context2D { constructor(c) { this.canvas = c; this.reset(); }
   clip(p, rule) { if (this.skip) return; if (!(p instanceof Path)) { rule = p; p = this.path; } const c = this.canvas, a = this.cover(p, rule, false); if (!this.mask && p.cv_?.r === a && p.cv_.mask) { this.mask = p.cv_.mask; return; } const k = this.mask ? this.mask.slice() : new Uint8Array(c.width_ * c.height_).fill(255); nx.clip(k, c.width_, c.height_, a?.x ?? 0, a?.y ?? 0, a?.alpha ?? null, a?.w ?? 0, a?.h ?? 0); if (!this.mask && p.cv_?.r === a) p.cv_.mask = k; this.mask = k; }   // a mask is only ever replaced, never changed: shared
   beginPath() { this.path = new Path(); } setLineDash(l) { this.dash = l.length ? l.length % 2 ? l.concat(l) : l.slice() : null; } getLineDash() { return this.dash || []; } isPointInPath() { return false; }
   drawImage(s, ...a) { if (this.skip || !s) return; if (this.filter && this.filter !== 'none' && this.filter.includes('grayscale')) s = greyOf(s, this.filter) || s; let sx = 0, sy = 0, sw, sh, x, y, w, h; const iw = s.naturalWidth || s.width, ih = s.naturalHeight || s.height; if (!iw || !ih) return; if (a.length >= 8) [sx, sy, sw, sh, x, y, w, h] = a; else { [x, y, w = iw, h = ih] = a; sw = iw; sh = ih; }
+    // a whole opaque WebGL canvas onto a canvas of its size: this canvas becomes that picture (alias_), not a copy of it; pixels
+    // makes it real when anything else is done to it, the game's textures take the WebGL picture as drawn (overrides.js)
+    { const gx = s.webgl_, c = this.canvas, m = this.m; if (gx && !gx.attrs_.alpha && !gx.lost_ && x0_(this, a.length, sx, sy, sw, sh, x, y, w, h, iw, ih, c) && m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 1 && m[4] === 0 && m[5] === 0) { c.alias_ = gx; c.ver_ = (c.ver_ || 0) + 1; return; } }
     const src = pixelsOf(s); if (!src) return; const c = this.canvas, soft = /blur\(([\d.]+)px\)/.exec(this.filter || ''), op = this.op; let d = c.pixels, go = op, al = this.globalAlpha; const aside = this.mask || soft || op === 1 || op === 4; if (aside) { d = new Uint8ClampedArray(c.width_ * c.height_ * 4); go = 0; }   // onto a layer of its own first
     const b = this.box(x, y, w, h), kx = sw / (b[2] - b[0]), ky = sh / (b[3] - b[1]); if (this.turned || (this.imageSmoothingEnabled && (Math.abs(kx - 1) > .01 || Math.abs(ky - 1) > .01) && kx < 2 && ky < 2)) { const m = this.m, A = m[0] * w / sw, B = m[1] * w / sw, C = m[2] * h / sh, D = m[3] * h / sh, E = m[0] * x + m[2] * y + m[4], F = m[1] * x + m[3] * y + m[5], t = A * D - B * C; if (t) nx.warp(d, c.width_, c.height_, go, al, src, iw, ih, Float32Array.of(D / t, -B / t, -C / t, A / t, (C * F - D * E) / t + sx, (B * E - A * F) / t + sy), sx, sy, sx + sw, sy + sh); }
     else if (b[6] > b[4] && b[7] > b[5]) nx.blit(d, c.width_, b[4], b[5], b[6], b[7], go, 255 * al, src, iw, ih, sx + (b[4] + .5 - b[0]) * kx, sy + (b[5] + .5 - b[1]) * ky, kx, ky); if (aside) { if (soft) nx.blur(d, c.width_, c.height_, +soft[1]); nx.layer(c.pixels, c.width_, c.height_, d, this.mask, op); } }
@@ -344,9 +349,12 @@ function greyOf(s, f) { const n = Math.min(1, parseFloat(/grayscale\(([\d.]+%?)\
   greys.set(s, { key, c }); return c; }
 const pixelsOf = (s) => { if (s instanceof Canvas) return s.pixels; const b = s.bitmap_ || s; if (!b.pixels) return null; return b.straight_ ||= unmultiply(b); };
 class Canvas extends Element_ { constructor(w = 300, h = 150) { super('canvas'); this.width_ = w; this.height_ = h; this.px_ = null; }
-  get width() { return this.width_; } set width(v) { this.width_ = v | 0; this.px_ = null; } get height() { return this.height_; } set height(v) { this.height_ = v | 0; this.px_ = null; }
-  get pixels() { this.ver_ = (this.ver_ || 0) + 1; return this.px_ ||= new Uint8ClampedArray(this.width_ * this.height_ * 4); } get data() { return this.pixels; }
-  getContext(t) { if (t === '2d') return this.c2d ||= this.cls?.has('sp-fx') || this.cls?.has('st-loop') ? new Live(this) : new Context2D(this); if (this.attrs.get('id') !== 'gl') return null; return G.gl_; }
+  get width() { return this.width_; } set width(v) { this.width_ = v | 0; this.px_ = null; this.alias_ = null; if (this.webgl_) this.webgl_.resized_ = true; } get height() { return this.height_; } set height(v) { this.height_ = v | 0; this.px_ = null; this.alias_ = null; if (this.webgl_) this.webgl_.resized_ = true; }
+  get pixels() { this.ver_ = (this.ver_ || 0) + 1; const p = this.px_ ||= new Uint8ClampedArray(this.width_ * this.height_ * 4); if (this.webgl_) this.webgl_.toPixels_(p); else if (this.alias_) { const x = this.alias_; this.alias_ = null; if (!x.lost_) x.toPixels_(p); } return p; } get data() { return this.pixels; }
+  getContext(t, a) { if (t === '2d') return this.webgl_ ? null : this.c2d ||= this.cls?.has('sp-fx') || this.cls?.has('st-loop') ? new Live(this) : new Context2D(this); if (this.attrs.get('id') === 'gl') return G.gl_;
+    // webgl.js: the other canvases' WebGL (one context a canvas, of the kind first asked for)
+    const v2 = t === 'webgl2'; if (!v2 && t !== 'webgl' && t !== 'experimental-webgl') return null; if (this.webgl_) return this.webgl_.v2_ === v2 ? this.webgl_ : null; if (!G.nxWebGL_ || this.c2d) return null;
+    try { return this.webgl_ = G.nxWebGL_(this, a, v2); } catch (e) { console.warn('WebGL: ' + (e?.message || e)); return null; } }
   snapshot() { return nx.bitmap(this.width_, this.height_, this.pixels, true); } transferToImageBitmap() { return this.snapshot(); } toDataURL() { return 'data:,'; } toBlob(f) { f(new Blob([])); } convertToBlob() { return Promise.resolve(new Blob([])); } captureStream() { return {}; } }
 G.HTMLCanvasElement = Canvas; G.OffscreenCanvas = Canvas; G.CanvasRenderingContext2D = Context2D; 
 G.DOMMatrix = class { scale() { return this; } translate() { return this; } rotate() { return this; } };
@@ -448,7 +456,14 @@ const fetchNet_ = (url, o) => new Promise((ok, no) => {
   asks_.set(id, (kind, status, text, data) => { sg?.removeEventListener('abort', stop); if (kind !== 6) { nx.print('fetch ' + url.split('?')[0] + ': ' + (text || 'failed')); no(new TypeError('Failed to fetch')); return; }
     const hd = {}; for (const l of (text || '').split('\n')) { const i = l.indexOf(':'); if (i > 0) { const k = l.slice(0, i).trim().toLowerCase(), v = l.slice(i + 1).trim(); hd[k] = k in hd ? hd[k] + ', ' + v : v; } }
     ok(new Response(data || new ArrayBuffer(0), { status, headers: hd, url })); }); });
-G.fetch = (u, o = {}) => { const url = String(u?.url ?? u?.href ?? u); return remote_(url) ? fetchNet_(url, o) : fetchLocal_(u, o); };
+// blob: URLs (URL.createObjectURL: GLTFLoader's embedded pictures, the game's own downloads) are kept until revoked
+const blobs_ = new Map(); let blobN_ = 0;
+// data: URLs (three.js scene files carry their textures as data:image/webp;base64,...)
+const dataUrl_ = (u) => { const c = u.indexOf(','), head = u.slice(5, c < 0 ? u.length : c), body = c < 0 ? '' : u.slice(c + 1), b64 = /;base64$/i.test(head);
+  let b; try { b = b64 ? nx.base64(body) : nx.bytes(decodeURIComponent(body)); } catch { return new Response(null, { status: 400 }); }
+  return new Response(b, { headers: { 'content-type': head.replace(/;base64$/i, '') || 'text/plain;charset=US-ASCII' } }); };
+G.fetch = (u, o = {}) => { const url = String(u?.url ?? u?.href ?? u); if (url.startsWith('data:')) return Promise.resolve(dataUrl_(url)); if (url.startsWith('blob:')) { const b = blobs_.get(url); return Promise.resolve(b ? new Response(b, { headers: { 'content-type': b.type || '' }, url }) : new Response(null, { status: 404, url })); }
+  return remote_(url) ? fetchNet_(url, o) : fetchLocal_(u, o); };
 G.XMLHttpRequest = class { open() {} send() { this.onerror?.(); } setRequestHeader() {} };
 G.TextDecoder = class { constructor(e = 'utf-8') { this.e = e; } decode(b) { if (!b) return ''; if (/^utf-?8$/i.test(this.e)) return nx.text(b); const u = b instanceof ArrayBuffer ? new Uint8Array(b) : new Uint8Array(b.buffer, b.byteOffset, b.byteLength); let s = ''; for (const x of u) s += String.fromCharCode(x); return s; } }; G.TextEncoder = class { encode(s) { return new Uint8Array(nx.bytes(String(s))); } };
 G.atob ||= (s) => { const A = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'; let o = '', v = 0, n = 0; for (const c of String(s).replace(/[=\s]/g, '')) { v = v << 6 | A.indexOf(c); n += 6; if (n >= 8) { n -= 8; o += String.fromCharCode(v >> n & 255); } } return o; };
@@ -480,7 +495,7 @@ G.URL = class URL { constructor(u, b) { const h = resolve_(u, b), m = URLRE_.exe
   get hash() { return this.hash_; } set hash(v) { v = String(v); this.hash_ = v && v !== '#' ? (v[0] === '#' ? v : '#' + v) : ''; }
   get searchParams() { if (!this.sp_) { this.sp_ = new URLSearchParams(this.search_); this.sp_.u_ = this; } return this.sp_; }
   get origin() { return /^(https?|wss?|ftp):$/.test(this.protocol_) ? this.protocol_ + '//' + this.host : 'null'; }
-  toString() { return this.href; } toJSON() { return this.href; } static canParse(u, b) { try { new URL(u, b); return true; } catch { return false; } } static parse(u, b) { try { return new URL(u, b); } catch { return null; } } static createObjectURL() { return 'blob:0'; } static revokeObjectURL() {} };
+  toString() { return this.href; } toJSON() { return this.href; } static canParse(u, b) { try { new URL(u, b); return true; } catch { return false; } } static parse(u, b) { try { return new URL(u, b); } catch { return null; } } static createObjectURL(b) { const u = 'blob:nx/' + (++blobN_); blobs_.set(u, b); return u; } static revokeObjectURL(u) { blobs_.delete(String(u)); } };
 
 // ---- storage, browser ----
 const store = (file) => { let m = {}; if (file) try { const b = nx.read(file); if (b) m = JSON.parse(nx.text(b)); } catch {} let dirty = false; const save = () => { if (!file || dirty) return; dirty = true; setTimeout(() => { dirty = false; nx.write(file, JSON.stringify(m)); }, 500); };

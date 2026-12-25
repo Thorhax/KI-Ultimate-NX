@@ -12,8 +12,14 @@ if (!/nolistcache/.test(nx.query)) { const list = KINativeInputs.prototype.list;
 // module and draw with WebGL2, neither of which the port has: the fight failed to load. Such a stage is drawn as the image stage
 // its own layers make (the Rift Sanctuary's still, which the game shows while the scene loads), as a stage without a model is;
 // its floor is the scene's (in scene terms), so the fighters stand at an image stage's usual floor line in the picture.
+// With WebGL (webgl.js) the Stage Editor's preview (a stage made without the game's textures) draws the scene itself; a
+// fight's stage stays the still (its scene read back and uploaded every frame would not keep 60 fps), and a fight's mesh
+// stage (the Training Dojo) its own picture without the mesh (nxFight_: webgl.js). ?stage3d: the scenes in fights too
 if (globalThis.KIModelStageClass && globalThis.KIVideoStage) { const pick = KIModelStageClass; class Still extends KIVideoStage { constructor(tex, d) { super(tex, { ...d, floor: undefined }); } }
-  globalThis.KIModelStageClass = (file) => { const C = pick(file); return C === globalThis.KIMeshStage ? C : Still; }; }
+  const s3d = /[?&]stage3d/.test(nx.query);
+  globalThis.KIModelStageClass = (file) => { const C = pick(file);
+    if (C === globalThis.KIMeshStage) return class extends C { constructor(t, d) { super(t, d); this.nxFight_ = !!t && !s3d; } };
+    return function (t, d) { return (t && !s3d) || !globalThis.nxWebGL_ ? new Still(t, d) : new C(t, d); }; }; }
 // (Switch port) The texture cache frees GPU textures (trim) and decoded pictures (trimRam) by walking its whole map, least recently
 // used first, after every decode and upload. The map keeps every texture the session has used, and during a fight's preload every
 // new picture is pinned: a walk that frees nothing passes 10-17 thousand entries some 3000 times, and a fight's load grew from
@@ -120,4 +126,19 @@ A.render = function (bg) {
 // button happened to answer it; its toasts speak of browser and Windows settings. Here it does nothing: no question, no
 // toast, no effect turned off.
 { const PG = globalThis.KIPerfGuard; if (PG) { PG.act = function () {}; PG.ask = function () { this.pending = false; this.declined = true; }; PG.askCard = function () { this.cardShown = true; }; } }
+// (Switch port) A WebGL canvas copied whole onto a 2D canvas of its size (the Training Dojo's 3D stage: drawImage, then
+// updateTexture of that canvas, each frame) makes that canvas an alias of the WebGL picture (env.js drawImage), and the
+// game's texture of it is filled from the WebGL picture at the size it was drawn (960 x 720 there): one read and one upload a
+// frame instead of a read, a scale to 1440 x 1080, a 2D copy and an upload of that. ?noalias: as before
+if (globalThis.KIGL && !/noalias/.test(nx.query)) { const P = KIGL.prototype, texture = P.texture, update = P.updateTexture;
+  const fill = (g, t, x) => { x.grab_(true); g.bindTexture(g.TEXTURE_2D, t.t);
+    if (t.aw_ !== x.fw_ || t.ah_ !== x.fh_) { g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, x.fw_, x.fh_, 0, g.RGBA, g.UNSIGNED_BYTE, null); t.aw_ = x.fw_; t.ah_ = x.fh_; }
+    g.texSubImage2D(g.TEXTURE_2D, 0, 0, 0, x.fw_, x.fh_, g.RGBA, g.UNSIGNED_BYTE, x.buf_); };
+  P.texture = function (src, o) { const x = src?.alias_; if (!x || x.lost_) return texture.call(this, src, o); const g = this.gl, t = { t: g.createTexture(), w: src.width, h: src.height };
+    fill(g, t, x); g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MIN_FILTER, g.LINEAR); g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MAG_FILTER, g.LINEAR);
+    g.texParameteri(g.TEXTURE_2D, g.TEXTURE_WRAP_S, g.CLAMP_TO_EDGE); g.texParameteri(g.TEXTURE_2D, g.TEXTURE_WRAP_T, g.CLAMP_TO_EDGE); return t; };
+  // a texture last filled from an alias and now from a plain canvas is made again at the canvas's size
+  P.updateTexture = function (t, src, o = {}) { const x = src?.alias_; if (x && !x.lost_) { this.flush(); fill(this.gl, t, x); return; }
+    if (!t?.aw_) return update.call(this, t, src, o); this.flush(); const g = this.gl; t.aw_ = t.ah_ = 0; g.bindTexture(g.TEXTURE_2D, t.t); g.pixelStorei(g.UNPACK_PREMULTIPLY_ALPHA_WEBGL, !o.premultiplied);
+    g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, g.RGBA, g.UNSIGNED_BYTE, src); g.pixelStorei(g.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true); }; }
 })();

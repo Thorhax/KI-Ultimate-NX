@@ -19,6 +19,7 @@
 #include "mips.h"
 #include "net.h"
 #include "crypto.h"
+#include "gles.h"
 JSValue js_arc(JSContext *c, JSValueConst t, int n, JSValueConst *v); JSValue js_big_allocs(JSContext *c, JSValueConst t, int n, JSValueConst *v); JSValue js_arc_blocks(JSContext *c, JSValueConst t, int n, JSValueConst *v);
 #include "paint.h"
 #include "stage.h"
@@ -273,6 +274,11 @@ static pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t 
 #define WAIT pthread_cond_wait(&cv, &lock_)
 #define WAKE pthread_cond_signal(&cv)
 #endif
+// WebP pictures (RIFF....WEBP: the Rift Sanctuary's textures, the announcer's picture, a player's own): libwebp's simple decoder
+// (BSD licence), its two functions declared here as the library has had them since 0.x (the PC links the system's copy)
+int WebPGetInfo(const uint8_t *data, size_t size, int *w, int *h); uint8_t *WebPDecodeRGBAInto(const uint8_t *data, size_t size, uint8_t *out, size_t out_size, int stride);
+static uint8_t *webp(const uint8_t *b, size_t n, int *w, int *h) { if (n < 16 || memcmp(b, "RIFF", 4) || memcmp(b + 8, "WEBP", 4) || !WebPGetInfo(b, n, w, h) || *w <= 0 || *h <= 0) return NULL;
+    size_t sz = (size_t)*w * *h * 4; uint8_t *p = malloc(sz); if (p && !WebPDecodeRGBAInto(b, n, p, sz, *w * 4)) { free(p); p = NULL; } return p; }
 static void decode(Job *j) { int k;
     if (j->kind == 1) { Sound *s = calloc(1, sizeof *s); s->refs = 1; if (sound_decode(s, j->in, j->len)) { j->snd = s; sound_count(s); } else free(s); free(j->in); j->in = NULL; return; }
     if (j->kind == 3) { FILE *f = fopen((char *)j->in, "rb"); free(j->in); j->in = NULL; j->out = NULL; size_t want = j->len; j->len = 0; if (!f) return; setvbuf(f, NULL, _IONBF, 0);
@@ -286,7 +292,7 @@ static void decode(Job *j) { int k;
     if (j->kind == 4) { uint8_t *d = malloc(j->len + 1); j->out = d; if (d) j->len = pak_read(j->w, (int64_t)j->ratio, d, j->len); else j->len = 0; return; }
     if (j->kind == 5) { const uint8_t *b = j->in; size_t len = j->len, size = b[len - 4] | b[len - 3] << 8 | b[len - 2] << 16 | (uint32_t)b[len - 1] << 24; j->out = unzip(b, len, 31, &size); j->len = j->out ? size : 0; free(j->in); j->in = NULL; return; }
     if (j->kind == 2) { j->snd = calloc(1, sizeof *j->snd); j->snd->refs = 1; sound_pitch(j->snd, j->from, j->ratio); sound_count(j->snd); sound_unref(j->from); return; }
-    uint8_t *p = stbi_load_from_memory(j->in, (int)j->len, &j->w, &j->h, &k, 4); free(j->in); j->in = NULL; if (p) premultiply(p, p, (size_t)j->w * j->h); j->out = p; }
+    uint8_t *p = webp(j->in, j->len, &j->w, &j->h); if (!p) p = stbi_load_from_memory(j->in, (int)j->len, &j->w, &j->h, &k, 4); free(j->in); j->in = NULL; if (p) premultiply(p, p, (size_t)j->w * j->h); j->out = p; }
 static double wk_ms[8], wk_wait[8]; static int wk_n[8]; static double wk_in[8];   // worker time per job kind (nx.workStats)
 static void work(void) { for (;;) { LOCK; while (!todo) WAIT; Job *j = todo; todo = j->next; if (!todo) todo_end = &todo; UNLOCK; if (j->id < 0) return; LOCK; working++; UNLOCK; int kd = j->kind & 7; double in = (double)j->len, t0 = now_ms(); decode(j); double dt = now_ms() - t0; LOCK; wk_ms[kd] += dt; wk_n[kd]++; wk_in[kd] += in; working--; j->next = done_; done_ = j; UNLOCK; } }
 static JSValue js_work_stats(JSContext *c, JSValueConst t, int n, JSValueConst *v) { char b[400]; int o = 0; LOCK; for (int k = 0; k < 8; k++) if (wk_n[k]) o += snprintf(b + o, sizeof b - o, "%skind %d: %d jobs %.0f ms %.1f MB in", o ? ", " : "", k, wk_n[k], wk_ms[k], wk_in[k] / 1048576), wk_n[k] = 0, wk_ms[k] = wk_in[k] = 0; UNLOCK; b[o] = 0; return JS_NewString(c, b); }
@@ -737,6 +743,15 @@ static JSValue js_fire(JSContext *c, JSValueConst t, int n, JSValueConst *v) {  
     memset(f + (size_t)(h - 1) * w, 45, w); for (int y = 1; y < h; y++) for (int x = 0; x < w; x++) { int src = y * w + x, q = f[src]; if (!q) { f[src - w] = 0; continue; } s ^= s << 13; s ^= s >> 17; s ^= s << 5; int r = (s >> 16) * 3 >> 16, to = src - w - r + 1, z = q - (r & 1) - ((s & 0xFFFF) < cool); f[to < 0 ? 0 : to] = z < 0 ? 0 : z; }
     for (int i = 0; i < w * h; i++) if ((size_t)f[i] * 4 + 4 <= pl) memcpy(d + i * 4, pal + f[i] * 4, 4); return JS_UNDEFINED; }
 // ---- KI2's skies (js/render/native-sky.js) ----
+// grain(Uint8ClampedArray, state, amplitude) -> state: the Arcade Ladders closet's grain loops (cabinet-scene.js: for each pixel
+// n = (r() - .5) * amplitude added to R, G and B, r() its 16807 generator), number for number as the script did them: the sum
+// in doubles (not fused), stored as a clamped array stores (round half to even). In script they were ~70% of the closet's
+// multi-second opening on the Switch
+static uint8_t clamp8_(double v) { if (!(v > 0)) return 0; if (v >= 255) return 255; double f = floor(v), h = f + .5; if (h < v) return (uint8_t)(f + 1); if (v < h) return (uint8_t)f; return ((int64_t)f & 1) ? (uint8_t)(f + 1) : (uint8_t)f; }
+static JSValue js_grain(JSContext *c, JSValueConst t, int n, JSValueConst *v) { size_t len; uint8_t *d = bytes_of(c, v[0], &len); double s0 = 0, amp = 0; JS_ToFloat64(c, &s0, v[1]); JS_ToFloat64(c, &amp, v[2]); if (!d) return JS_NewFloat64(c, s0);
+    uint64_t s = (uint64_t)s0; for (size_t i = 0; i < len; i += 4) { s = s * 16807 % 2147483647; volatile double k = ((double)s / 2147483647 - .5) * amp; double e = k;
+        d[i] = clamp8_(d[i] + e); if (i + 1 < len) d[i + 1] = clamp8_(d[i + 1] + e); if (i + 2 < len) d[i + 2] = clamp8_(d[i + 2] + e); }
+    return JS_NewFloat64(c, (double)s); }
 static JSValue js_base64(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // base64(text) -> ArrayBuffer
     size_t l, k = 0; const char *s = JS_ToCStringLen(c, &l, v[0]); if (!s) return JS_EXCEPTION; static int8_t tab[256]; if (!tab['A']) { memset(tab, -1, 256); const char *a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; for (int i = 0; i < 64; i++) tab[(uint8_t)a[i]] = i; } uint8_t *o = malloc(l / 4 * 3 + 4); uint32_t w = 0; int b = 0; for (size_t i = 0; i < l; i++) { int x = tab[(uint8_t)s[i]]; if (x < 0) continue; w = w << 6 | x; if ((b += 6) >= 8) { b -= 8; o[k++] = w >> b; } } JS_FreeCString(c, s); JSValue r = JS_NewArrayBufferCopy(c, o, k); free(o); return r; }
 typedef struct { const int32_t *nodes; const uint16_t *sky, *anim; size_t sky_n, anim_n, count; uint16_t *values; uint32_t *marks, epoch; double time; size_t phase; } Sky;
@@ -788,6 +803,13 @@ static const uint8_t *source(JSContext *c, JSValueConst o, int *w, int *h) {   /
     size_t need = 4L * *w * *h; if (!s || len < need) return NULL;
     if (unpack_premul) { if (tmp_n < need) tmp = realloc(tmp, tmp_n = need); premultiply(tmp, s, need / 4); return tmp; } return s;
 }
+// for gles.c (the WebGL canvases)
+uint8_t *gl_bytes(JSContext *c, JSValueConst v, size_t *len) { return bytes_of(c, v, len); }
+const uint8_t *gl_image(JSContext *c, JSValueConst o, int *w, int *h, bool *premul) {
+    Bitmap *b = JS_GetOpaque(o, bitmap_id); if (b) { *w = b->w; *h = b->h; *premul = true; return b->px; }
+    JSValue k = JS_GetPropertyStr(c, o, "bitmap_"); if (JS_IsObject(k)) { const uint8_t *r = gl_image(c, k, w, h, premul); JS_FreeValue(c, k); return r; } JS_FreeValue(c, k);
+    bool was = unpack_premul; unpack_premul = false; const uint8_t *r = source(c, o, w, h); unpack_premul = was; *premul = false; return r; }
+void gl_say(const char *f, ...) { char b[1024]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a); say("%s", b); }
 GLF(g_image) { int w, h; const uint8_t *p = NULL;
     if (n >= 9) { w = I(3); h = I(4); } else { p = source(c, v[5], &w, &h); if (!p) return JS_ThrowTypeError(c, "texImage2D: no pixels (%dx%d)", w, h); }
     gfx_tex_image(bound[unit], w, h, p); return JS_UNDEFINED; }
@@ -827,6 +849,7 @@ static uint64_t pad_word, pad_word2; static float stick[4], stick2[4]; static bo
 // the touch screen, read with the pad each frame: up to 4 fingers, [id, x, y] in screen pixels (1280 x 720). On the PC KI_TOUCH
 // scripts it for tests: "from-to:x,y" or "from-to:x,y>x2,y2" (moving from the first point to the second), ';' between
 static int touch_n; static float touch_xy[8]; static uint32_t touch_id[4];
+GLF(js_gles_test) { char b[600]; gles_test(b, sizeof b); return JS_NewString(c, b); }
 GLF(js_touch) { JSValue a = JS_NewArray(c); for (int i = 0; i < touch_n; i++) { JSValue t = JS_NewArray(c); JS_SetPropertyUint32(c, t, 0, JS_NewInt32(c, (int32_t)touch_id[i])); JS_SetPropertyUint32(c, t, 1, JS_NewFloat64(c, touch_xy[2 * i]));
         JS_SetPropertyUint32(c, t, 2, JS_NewFloat64(c, touch_xy[2 * i + 1])); JS_SetPropertyUint32(c, a, (uint32_t)i, t); } return a; }
 // [buttons, 4 stick axes] for player 1, then the same for player 2 and whether a second controller is there
@@ -953,14 +976,31 @@ static void qbc_tidy(void) {
 // only the cache is looked at, and JS_UNINITIALIZED comes back when the source is needed
 static double st_io, st_de, st_hash, st_comp; static int st_n; static size_t st_bytes;   // ?startlog: where the scripts' start goes
 static struct { uint64_t name, src; } srcs_[128]; static int srcs_n;   // the source hash of each script run from its text (nx.sourceHash)
+static int eval_type = JS_EVAL_TYPE_GLOBAL;   // JS_EVAL_TYPE_MODULE while a module (three.js) is compiled
 static JSValue compile(JSContext *c, const char *src, size_t len, const char *name, uint64_t key, bool *hit) {
-    qbc_open(); *hit = false; if (!qbc_f) return src ? JS_Eval(c, src, len, name, JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY) : JS_UNINITIALIZED;
+    qbc_open(); *hit = false; if (!qbc_f) return src ? JS_Eval(c, src, len, name, eval_type | JS_EVAL_FLAG_COMPILE_ONLY) : JS_UNINITIALIZED;
     double q0 = now_ms(); uint64_t nh = fnv64(name, strlen(name), 0xcbf29ce484222325ull), sh = key ? key : fnv64(src, len, 0xcbf29ce484222325ull ^ len); double q1 = now_ms(); if (!key && src && srcs_n < 128) { srcs_[srcs_n].name = nh; srcs_[srcs_n++].src = sh; } size_t bl; bool own; uint8_t *bc = qbc_get(nh, sh, &bl, &own); double q2 = now_ms(); st_hash += q1 - q0; st_io += q2 - q1;
     if (bc) { JSValue fn = JS_ReadObject(c, bc, bl, JS_READ_OBJ_BYTECODE); st_de += now_ms() - q2; st_n++; st_bytes += bl; if (own) free(bc); if (!JS_IsException(fn)) { *hit = true; return fn; } JS_FreeValue(c, JS_GetException(c)); }
     if (!src) return JS_UNINITIALIZED;
-    JSValue fn = JS_Eval(c, src, len, name, JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY); if (JS_IsException(fn)) return fn;
+    JSValue fn = JS_Eval(c, src, len, name, eval_type | JS_EVAL_FLAG_COMPILE_ONLY); if (JS_IsException(fn)) return fn;
     size_t sz; uint8_t *out = JS_WriteObject(c, &sz, fn, JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_STRIP_SOURCE); if (out) { qbc_put(nh, sh, out, sz); js_free(c, out); } else JS_FreeValue(c, JS_GetException(c));   // no source text: every function's (nested ones over and over) was most of the file
     return fn; }
+// ES modules (import() of three.js by the game's 3D scenes): a relative name is taken against the importing file's folder;
+// the source comes from nxModuleSource_(name) (env.js: the pack's file with boot.js's patches), compiled into qbc.bin too
+static char *mod_normalize(JSContext *c, const char *base, const char *name, void *op) {
+    if (name[0] != '.') return js_strdup(c, name);
+    char b[1024]; const char *sl = strrchr(base, '/'); snprintf(b, sizeof b, "%.*s%s%s", sl ? (int)(sl - base) : 0, base, sl ? "/" : "", name);
+    char *seg[64]; int ns = 0; char out[1024]; size_t o = 0;
+    for (char *t = strtok(b, "/"); t && ns < 64; t = strtok(NULL, "/")) { if (!strcmp(t, ".")) continue; if (!strcmp(t, "..") && ns && strcmp(seg[ns - 1], "..")) { ns--; continue; } seg[ns++] = t; }
+    out[0] = 0; for (int i = 0; i < ns; i++) o += snprintf(out + o, o < sizeof out ? sizeof out - o : 0, "%s%s", i ? "/" : "", seg[i]); return js_strdup(c, out); }
+static JSModuleDef *mod_load(JSContext *c, const char *name, void *op) {
+    JSValue g = JS_GetGlobalObject(c), f = JS_GetPropertyStr(c, g, "nxModuleSource_"), a = JS_NewString(c, name); JS_FreeValue(c, g);
+    JSValue src = JS_IsFunction(c, f) ? JS_Call(c, f, JS_UNDEFINED, 1, &a) : JS_NULL; JS_FreeValue(c, f); JS_FreeValue(c, a);
+    if (JS_IsException(src)) return NULL; if (!JS_IsString(src)) { JS_FreeValue(c, src); JS_ThrowReferenceError(c, "could not load module '%s'", name); return NULL; }
+    size_t len; const char *s = JS_ToCStringLen(c, &len, src); double t0 = now_ms(); bool hit = false; eval_type = JS_EVAL_TYPE_MODULE; JSValue fn = compile(c, s, len, name, 0, &hit); eval_type = JS_EVAL_TYPE_GLOBAL;
+    JS_FreeCString(c, s); JS_FreeValue(c, src); if (JS_IsException(fn)) return NULL;
+    if (strstr(query, "&modlog")) say("module %s: %s in %.0f ms", name, hit ? "from qbc.bin" : "compiled", now_ms() - t0);
+    JSModuleDef *m = JS_VALUE_GET_PTR(fn); JS_FreeValue(c, fn); return m; }
 // run(name): a script of the game, in the global scope. run(name, source): a patched copy. run(name, source | null, patches):
 // a patched copy of a pack's file kept in qbc.bin by the file and its patches (a text naming them), so a start need not read
 // and patch it: with null, false comes back when it is not kept (then the source is wanted)
@@ -1012,7 +1052,7 @@ static void game(void *arg) {
 #ifdef __SWITCH__
     o.random_bytes = nx_random;
 #endif
-    JSRuntime *rt = JS_NewRuntime3(&o); JS_SetMaxStackSize(rt, 6 << 20); JS_SetGCThreshold(rt, GC_LIMIT); JS_SetHostPromiseRejectionTracker(rt, rejected, NULL);
+    JSRuntime *rt = JS_NewRuntime3(&o); JS_SetModuleLoaderFunc(rt, mod_normalize, mod_load, NULL); JS_SetMaxStackSize(rt, 6 << 20); JS_SetGCThreshold(rt, GC_LIMIT); JS_SetHostPromiseRejectionTracker(rt, rejected, NULL);
     if (getenv("KI_HANG")) { hang_ms = atoi(getenv("KI_HANG")); JS_SetInterruptHandler(rt, watchdog, NULL); } call_t = now_ms();
     if (getenv("KI_PROF")) prof = fopen(getenv("KI_PROF"), "w"); else if (strstr(query, "&prof")) { char pp[300]; full(pp, sizeof pp, "native/prof.txt"); prof = fopen(pp, "w"); } if (prof) JS_SetInterruptHandler(rt, watchdog, NULL);
     JSContext *c = JS_NewContext(rt); JSValue g = JS_GetGlobalObject(c), x = JS_NewObject(c), gl = JS_NewObject(c);
@@ -1020,7 +1060,7 @@ static void game(void *arg) {
     JS_SetPropertyStr(c, bp, "close", JS_NewCFunction(c, js_bitmap_close, "close", 0)); JS_SetPropertyStr(c, bp, "pixels", JS_NewCFunction(c, js_bitmap_pixels, "pixels", 0)); JS_SetClassProto(c, bitmap_id, bp);
     JS_SetPropertyFunctionList(c, gl, gl_functions, sizeof gl_functions / sizeof *gl_functions);
     static const JSCFunctionListEntry fns[] = {E("read", js_read, 1), E("size", js_size, 1), E("wsOpen", js_ws_open, 2), E("wsSend", js_ws_send, 2), E("wsClose", js_ws_close, 3), E("http", js_http, 5), E("netCancel", js_net_cancel, 1), E("netPoll", js_net_poll, 1), E("random", js_random, 1), E("keyboard", js_keyboard, 3), E("fnv16", js_fnv16, 2), E("fnvBytes", js_fnv_bytes, 2), E("sha256", js_sha256, 1), E("ecGenerate", js_ec_generate, 0), E("ecSign", js_ec_sign, 2), E("ecVerify", js_ec_verify, 3), E("ecPublic", js_ec_public, 1), E("write", js_write, 2), E("list", js_list, 1), E("remove", js_remove, 1), E("text", js_text, 1), E("bytes", js_bytes, 1), E("gunzip", js_gunzip, 1), E("inflate", js_inflate, 4), E("bitmap", js_bitmap, 4), E("decode", js_decode, 2),
-        E("decoded", js_decoded, 1), E("artFrame", js_art_frame, 4), E("pad", js_pad, 0), E("touch", js_touch, 0), E("now", js_now, 0), E("print", js_print, 1), E("quit", js_quit, 0), E("run", js_run, 2), E("sourceHash", js_source_hash, 1), E("strokePrefix", js_stroke_prefix, 8), E("qbcTidy", js_qbc_tidy, 0), E("stats", js_stats, 0), E("mem", js_mem, 0), E("memParts", js_mem_parts, 0)
+        E("decoded", js_decoded, 1), E("artFrame", js_art_frame, 4), E("glesTest", js_gles_test, 0), E("pad", js_pad, 0), E("touch", js_touch, 0), E("now", js_now, 0), E("print", js_print, 1), E("quit", js_quit, 0), E("run", js_run, 2), E("sourceHash", js_source_hash, 1), E("strokePrefix", js_stroke_prefix, 8), E("qbcTidy", js_qbc_tidy, 0), E("stats", js_stats, 0), E("mem", js_mem, 0), E("memParts", js_mem_parts, 0)
 #ifdef QJS_REFERRERS
         , E("debugPath", js_debug_path, 1), E("debugCounts", js_debug_counts, 0)
 #endif
@@ -1028,9 +1068,9 @@ static void game(void *arg) {
 #ifdef MEMTRACE
         , E("bigAllocs", js_big_allocs, 0)
 #endif
-        , E("hash", js_hash, 1), E("noise", js_noise, 1), E("bitmapBytes", js_bitmaps, 0), E("fill", js_fill, 11), E("blit", js_blit, 15), E("rgb555", js_rgb555, 2), E("alpha555", js_alpha555, 3), E("sprite", js_sprite, 15), E("stage2", js_stage2, 14), E("stage2Run", js_stage2_run, 0), E("skyTiles", js_sky_tiles, 3), E("skyRows", js_sky_rows, 7), E("project1", js_project1, 3), E("stage1", js_stage1, 9), E("stage1Run", js_stage1_run, 0), E("skyLayer", js_sky_layer, 7), E("skyPatch", js_sky_patch, 3), E("tint", js_tint, 2), E("cloud", js_cloud, 10), E("panorama", js_panorama, 5), E("overlay", js_overlay, 4), E("canyon", js_canyon, 5), E("canyonWide", js_canyon_wide, 8), E("springs", js_springs, 5), E("gc", js_gc, 0), E("skyPlan", js_sky_plan, 8), E("planDecode", js_plan_decode, 4), E("beamRow", js_beam_row, 5), E("box", js_box, 1), E("boxPixels", js_box_pixels, 6), E("used", js_used, 1), E("quadVerts", js_quad_verts, 14), E("quadRun", js_quad_run, 8), E("motion", js_motion, 3), E("shares", js_shares, 5), E("soundDecode", js_sound_decode, 2), E("soundPitch", js_sound_pitch, 3), E("soundPeek", js_sound_peek, 3), E("play", js_play, 9), E("gain", js_gain, 3), E("stop", js_stop, 1), E("ended", js_ended, 0), E("atime", js_atime, 0), E("voices", js_voices, 0), E("font", js_font, 1), E("glyphs", js_text_shape, 6), E("ink", js_ink, 10), E("unmultiply", js_unmultiply, 2), E("mips", js_mips, 9), E("arc", js_arc, 6), E("arcBlocks", js_arc_blocks, 1), E("differ", js_differ, 2), E("shape", js_shape, 7), E("dashes", js_dashes, 18), E("polygon", js_polygon, 4), E("side", js_side, 8), E("picture", js_picture, 12), E("stain", js_stain, 13), E("alpha", js_alpha, 1), E("feather", js_feather, 5), E("rle3", js_rle3, 3), E("weather2", js_weather2, 10), E("readAsync", js_read_async, 4), E("gunzipAsync", js_gunzip_async, 2), E("saveGz", js_save_gz, 3), E("ki1Rows", js_ki1_rows, 5), E("ki2Draw", js_ki2_draw, 5), E("workStats", js_work_stats, 0), E("cloudShift", js_cloud_shift, 4), E("tone", js_tone, 2), E("texture", js_texture, 4), E("quad", js_quad, 13), E("quads", js_quads, 6), E("path", js_path, 9), E("pour", js_pour, 13), E("clip", js_clip, 8), E("layer", js_layer, 6), E("cut", js_cut, 6), E("fire", js_fire, 6), E("base64", js_base64, 1), E("sky", js_sky, 11), E("blur", js_blur, 4), E("warp", js_warp, 13)};
+        , E("hash", js_hash, 1), E("noise", js_noise, 1), E("bitmapBytes", js_bitmaps, 0), E("fill", js_fill, 11), E("blit", js_blit, 15), E("rgb555", js_rgb555, 2), E("alpha555", js_alpha555, 3), E("sprite", js_sprite, 15), E("stage2", js_stage2, 14), E("stage2Run", js_stage2_run, 0), E("skyTiles", js_sky_tiles, 3), E("skyRows", js_sky_rows, 7), E("project1", js_project1, 3), E("stage1", js_stage1, 9), E("stage1Run", js_stage1_run, 0), E("skyLayer", js_sky_layer, 7), E("skyPatch", js_sky_patch, 3), E("tint", js_tint, 2), E("cloud", js_cloud, 10), E("panorama", js_panorama, 5), E("overlay", js_overlay, 4), E("canyon", js_canyon, 5), E("canyonWide", js_canyon_wide, 8), E("springs", js_springs, 5), E("gc", js_gc, 0), E("skyPlan", js_sky_plan, 8), E("planDecode", js_plan_decode, 4), E("beamRow", js_beam_row, 5), E("box", js_box, 1), E("boxPixels", js_box_pixels, 6), E("used", js_used, 1), E("quadVerts", js_quad_verts, 14), E("quadRun", js_quad_run, 8), E("motion", js_motion, 3), E("shares", js_shares, 5), E("soundDecode", js_sound_decode, 2), E("soundPitch", js_sound_pitch, 3), E("soundPeek", js_sound_peek, 3), E("play", js_play, 9), E("gain", js_gain, 3), E("stop", js_stop, 1), E("ended", js_ended, 0), E("atime", js_atime, 0), E("voices", js_voices, 0), E("font", js_font, 1), E("glyphs", js_text_shape, 6), E("ink", js_ink, 10), E("unmultiply", js_unmultiply, 2), E("mips", js_mips, 9), E("arc", js_arc, 6), E("arcBlocks", js_arc_blocks, 1), E("differ", js_differ, 2), E("shape", js_shape, 7), E("dashes", js_dashes, 18), E("polygon", js_polygon, 4), E("side", js_side, 8), E("picture", js_picture, 12), E("stain", js_stain, 13), E("alpha", js_alpha, 1), E("feather", js_feather, 5), E("rle3", js_rle3, 3), E("weather2", js_weather2, 10), E("readAsync", js_read_async, 4), E("gunzipAsync", js_gunzip_async, 2), E("saveGz", js_save_gz, 3), E("ki1Rows", js_ki1_rows, 5), E("ki2Draw", js_ki2_draw, 5), E("workStats", js_work_stats, 0), E("cloudShift", js_cloud_shift, 4), E("tone", js_tone, 2), E("texture", js_texture, 4), E("quad", js_quad, 13), E("quads", js_quads, 6), E("path", js_path, 9), E("pour", js_pour, 13), E("clip", js_clip, 8), E("layer", js_layer, 6), E("cut", js_cut, 6), E("fire", js_fire, 6), E("base64", js_base64, 1), E("grain", js_grain, 3), E("sky", js_sky, 11), E("blur", js_blur, 4), E("warp", js_warp, 13)};
     JS_SetPropertyFunctionList(c, x, fns, sizeof fns / sizeof *fns);
-    JS_SetPropertyStr(c, x, "gl", gl); JS_SetPropertyStr(c, x, "query", JS_NewString(c, query)); JS_SetPropertyStr(c, x, "width", JS_NewInt32(c, W)); JS_SetPropertyStr(c, x, "height", JS_NewInt32(c, H));
+    gles_query_ = query; gles_install(c, x); JS_SetPropertyStr(c, x, "gl", gl); JS_SetPropertyStr(c, x, "query", JS_NewString(c, query)); JS_SetPropertyStr(c, x, "width", JS_NewInt32(c, W)); JS_SetPropertyStr(c, x, "height", JS_NewInt32(c, H));
     JS_SetPropertyStr(c, x, "maxFrames", JS_NewInt32(c, max_frames)); JS_SetPropertyStr(c, g, "nx", x);
     say("start: script engine %.0f ms", now_ms() - t_main); JSValueConst a = JS_NewString(c, "native/env.js"); JS_FreeValue(c, js_run(c, JS_UNDEFINED, 1, &a)); a = JS_NewString(c, "native/boot.js"); JS_FreeValue(c, js_run(c, JS_UNDEFINED, 1, &a)); double tj = now_ms(); jobs(rt); if (strstr(query, "startlog")) say("start: waiting jobs %.0f ms", now_ms() - tj); say("start: game scripts done %.0f ms", now_ms() - t_main); if (strstr(query, "startlog")) say("start: %d scripts from qbc.bin (%.1f of %.1f MB, %d records): reading %.0f ms (%.1f MB read ahead by %.0f ms), making them %.0f ms, source hashes %.0f ms", st_n, st_bytes / 1048576.0, qbc_end / 1048576.0, qbc_n, st_io, qpre_bytes / 1048576.0, qpre_ms, st_de, st_hash);
     JSValue frame = JS_GetPropertyStr(c, g, "frame_"); JSValue pump = JS_GetPropertyStr(c, g, "pump_"), timers = JS_GetPropertyStr(c, g, "timers_"); double t0 = now_ms(), slow = 0, busy = 0; int count = 0, late = 0, over = 0; double shown = now_ms(); extern double gfx_waited;
@@ -1123,6 +1163,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < workers; i++) pthread_join(th[i], NULL);
 #endif
     net_exit();   // the network's threads too (closed and joined)
+    gles_exit();   // the WebGL canvases' GL (Mesa's threads joined)
     audio_exit(); gfx_exit(); if (logf_) fclose(logf_);
 #ifdef __SWITCH__
     socketExit();
