@@ -24,11 +24,11 @@ generates `out/arc_ki1.c` / `out/arc_ki2.c` from your own data build, so the NRO
   The game's clock leaves the recording time out, so the files play at full speed while the console runs at about a third
   of it
 - display: Options > Display > Overlays (scanlines / CRT) is drawn over everything, fights included, but is off unless
-  chosen (`kiu.videoEffect.nx`: the Switch's LCD and HD screens want the clear picture). The desert's heat spans the whole
-  widescreen picture and its rising bands have soft edges; `?novfx`, `?heat43`, `?hardbands` give the game's own drawing
-  (`?noheatbands`: no bands at all). Options > Display > 4:3 Sides fills the bars beside a 4:3 fight with a soft, dimmed copy
-  of the picture (blurred on the GPU by halving blits, `nx.backdrop`; `kiu.sidefill.nx`, Blurred unless set to Black;
-  `?nofill`)
+  chosen (`kiu.videoEffect.nx`: the Switch's LCD and HD screens want the clear picture). The desert's heat spans the
+  whole widescreen picture, without its rising bands (faint lines drifting up a clear picture); `?heatbands` draws
+  them with soft edges, `?novfx`, `?heat43`, `?hardbands` give the game's own drawing. Options > Display > 4:3 Sides
+  fills the bars beside a 4:3 fight with a soft, dimmed copy of the picture (blurred on the GPU by halving blits,
+  `nx.backdrop`; `kiu.sidefill.nx`, Blurred unless set to Black; `?nofill`)
 - fight HUD (`js/hud.js`): the shadow pips and Spinal's skulls come from the values the game builds their HTML from, so
   that HTML is never parsed in a fight (Spinal's skulls changed it every 4 frames: 42-44 fps on the Switch, now 54-58);
   `?pipsdom` reads them back from the page as before

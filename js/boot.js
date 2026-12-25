@@ -236,10 +236,12 @@
   if (!/heat43/.test(nx.query)) (PATCH['js/game/native-test.js'] ||= []).push(["if(type==='heat'){", "if(type==='heat'){if(this.stage?.hasSides?.()&&v[2]<1920)v=[0,v[1],1920,v[3]];"]);
   // its rising shimmer bands are hard-edged strips (4 to 13 px at 2.5%): on the clear picture of an LCD or HD screen (no scanlines,
   // Options > Display > Overlays off) they read as lines drifting up the desert. Each is drawn as 4 strips of a quarter, each 3 px
-  // taller at both ends than the one before: as bright in the middle, fading out over 9 px. ?hardbands: as the game draws them
-  if (!/hardbands/.test(nx.query)) (PATCH['js/game/native-test.js'] ||= []).push(["gl.rect(x,y,v[2]+80,h,[1,.9,.7,.025*k]);}", "for(let j=0;j<4;j++)gl.rect(x,y-3*j,v[2]+80,h+6*j,[1,.9,.7,.025*k/4]);}"]);
-  // ?noheatbands: none of the rising bands at all (the haze and the warm veil stay), to compare with the feathered ones above
-  if (/noheatbands/.test(nx.query)) (PATCH['js/game/native-test.js'] ||= []).push(['for(let i=0;i<Math.round(14*k);i++){const y=v[1]+v[3]-((t*.6*(1+i%3)+i*97)%v[3])', 'for(let i=0;i<0;i++){const y=v[1]+v[3]-((t*.6*(1+i%3)+i*97)%v[3])']);
+  // taller at both ends than the one before: as bright in the middle, fading out over 9 px. Only with ?heatbands now (below)
+  if (/[?&]heatbands/.test(nx.query)) (PATCH['js/game/native-test.js'] ||= []).push(["gl.rect(x,y,v[2]+80,h,[1,.9,.7,.025*k]);}", "for(let j=0;j<4;j++)gl.rect(x,y-3*j,v[2]+80,h+6*j,[1,.9,.7,.025*k/4]);}"]);
+  // no rising bands at all by default (the haze and the warm veil stay): compared side by side on a TV (the game's hard bands, the
+  // feathered ones, none), none was the choice. Cinder's desert always has this heat, ki1:5 in half its fights, custom weather when
+  // chosen. ?heatbands: the feathered bands; ?hardbands: the game's own
+  if (!/[?&](heat|hard)bands/.test(nx.query)) (PATCH['js/game/native-test.js'] ||= []).push(['for(let i=0;i<Math.round(14*k);i++){const y=v[1]+v[3]-((t*.6*(1+i%3)+i*97)%v[3])', 'for(let i=0;i<0;i++){const y=v[1]+v[3]-((t*.6*(1+i%3)+i*97)%v[3])']);
   (PATCH['js/game/native-test.js'] ||= []).push(["this.textureLease=await this.app.tex.preload(", "await nextFrame_();globalThis.dsNewRound_?.();this.textureLease=await this.app.tex.preload("]);
   (PATCH['js/render/native-ringout.js'] ||= []).push(rgb_('this.pixels', 'd', 'for(let i=0;i<76800;i++){const v=this.pixels[i],p=i*4;d[p]='), rgb_('this.pixels', 'd', 'for(let i=0;i<76800;i++){const c=this.pixels[i],p=i*4;d[p]='));
   // widescreen (Options, 1.0.4): the 3D stages draw 428 wide; the C loops (stages.js, stage.h) take the width (the KI2 bridge
