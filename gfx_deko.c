@@ -140,6 +140,17 @@ void gfx_draw(const GfxUniforms *u, const GfxState *s, int a, int b, const float
     memcpy((char *)dkMemBlockGetCpuAddr(fr[cur].verts) + fr[cur].vt, v, len); dkCmdBufBindVtxBuffer(C, 0, dkMemBlockGetGpuAddr(fr[cur].verts) + fr[cur].vt, len); dkCmdBufDraw(C, DkPrimitive_Triangles, n, 1, 0, 0); fr[cur].vt += len; st.draws++; st.verts += n;
 }
 // ---- recording (&capture): the finished picture is copied into CPU memory before it goes up ----
+// 4:3 sides (nx.backdrop): the screen rectangle into texture id, blurred: five halving blits with linear filtering (each averages
+// 2 x 2, a box filter), then stretched back up to the texture's size; rows top first (no flip, unlike gfx_tex_copy_screen)
+void gfx_backdrop(int id, int x, int y, int w, int h) {
+    Tex *t = &tex[id]; if (!id || !t->size || w < 64 || h < 36 || x < 0 || y < 0 || x + w > W || y + h > H) return; bind();
+    static int lv[5]; DkImageView src; dkImageViewDefaults(&src, &fb[slot]); const DkImageView *from = &src; DkImageRect a = {(uint32_t)x, (uint32_t)y, 0, (uint32_t)w, (uint32_t)h, 1};
+    dkCmdBufBarrier(C, DkBarrier_Full, 0);
+    for (int i = 0; i < 5; i++) { int lw = ((int)a.width + 1) / 2, lh = ((int)a.height + 1) / 2; if (!lv[i]) lv[i] = gfx_tex_new(); if (!lv[i]) return; Tex *L = &tex[lv[i]];
+        if (!L->size || L->w != lw || L->h != lh) gfx_tex_image(lv[i], lw, lh, NULL); if (!L->size) return;
+        DkImageRect b = {0, 0, 0, (uint32_t)lw, (uint32_t)lh, 1}; dkCmdBufBlitImage(C, from, &a, &L->view, &b, DkBlitFlag_FilterLinear, 0); dkCmdBufBarrier(C, DkBarrier_Full, 0); a = b; from = &L->view; }
+    DkImageRect b = {0, 0, 0, (uint32_t)t->w, (uint32_t)t->h, 1}; dkCmdBufBlitImage(C, from, &a, &t->view, &b, DkBlitFlag_FilterLinear, 0);
+    dkCmdBufBarrier(C, DkBarrier_Full, DkInvalidateFlags_Image); dirty_desc = true; }
 static DkMemBlock cap_mem, cap_buf; static DkImage cap_img; static bool cap_armed; static int cap_fr = -1;
 void gfx_capture_arm(void) { cap_armed = true; }
 static void capture_cmds(void) {

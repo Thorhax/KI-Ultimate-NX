@@ -19,6 +19,7 @@ void gfx_tex_sub(int t, int w, int h, const uint8_t *rgba);
 void gfx_tex_filter(int t, bool linear);
 void gfx_tex_free(int t);
 void gfx_tex_copy_screen(int t);                                       // bottom row first, as glCopyTexSubImage2D
+void gfx_backdrop(int t, int x, int y, int w, int h);                  // the screen rectangle (pixels, top row first) into t, blurred (4:3 sides)
 void gfx_clear(void);
 void gfx_draw(const GfxUniforms *u, const GfxState *s, int tex0, int tex1, const float *v, int vertices);
 void gfx_present(void);

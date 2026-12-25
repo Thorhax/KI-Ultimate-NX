@@ -16,6 +16,16 @@ void gfx_tex_image(int t, int w, int h, const uint8_t *p) { uploads++; bytes += 
 void gfx_tex_sub(int t, int w, int h, const uint8_t *p) { uploads++; bytes += 4L * w * h; if (keep() && T[t].p) for (int y = 0; y < h && y < T[t].h; y++) memcpy(T[t].p + 4L * y * T[t].w, p + 4L * y * w, 4L * (w < T[t].w ? w : T[t].w)); }
 void gfx_tex_filter(int t, bool l) { T[t].linear = l; } void gfx_tex_free(int t) { live--; free(T[t].p); T[t].p = NULL; freed[freed_n++] = t; }
 void gfx_tex_copy_screen(int t) { if (shot && T[t].p && T[t].w == FW && T[t].h == FH) for (int y = 0; y < FH; y++) memcpy(T[t].p + 4L * y * FW, fb + 4L * (FH - 1 - y) * FW, 4L * FW); }
+// 4:3 sides (nx.backdrop), in software for screenshots: the rectangle averaged down to 1/32 (as the Switch's five halvings), then
+// stretched bilinearly to the texture's size; rows top first
+void gfx_backdrop(int t, int x, int y, int w, int h) { if (!shot || !T[t].p || w < 64 || h < 36 || x < 0 || y < 0 || x + w > FW || y + h > FH) return;
+    int sw = (w + 31) / 32, sh = (h + 31) / 32; float *g = calloc((size_t)sw * sh * 4, sizeof *g); if (!g) return;
+    for (int j = 0; j < sh; j++) for (int i = 0; i < sw; i++) { float acc[4] = {0}; int n = 0; for (int yy = y + j * 32; yy < y + (j + 1) * 32 && yy < y + h; yy++) for (int xx = x + i * 32; xx < x + (i + 1) * 32 && xx < x + w; xx++) { const uint8_t *p = fb + 4L * (yy * FW + xx); for (int k = 0; k < 4; k++) acc[k] += p[k]; n++; }
+        for (int k = 0; k < 4; k++) g[(j * sw + i) * 4 + k] = n ? acc[k] / n : 0; }
+    for (int j = 0; j < T[t].h; j++) for (int i = 0; i < T[t].w; i++) { float fx = (i + .5f) * sw / T[t].w - .5f, fy = (j + .5f) * sh / T[t].h - .5f; int ix = floorf(fx), iy = floorf(fy); fx -= ix; fy -= iy;
+        for (int k = 0; k < 4; k++) { float v = 0; for (int e = 0; e < 4; e++) { int X = ix + (e & 1), Y = iy + (e >> 1); X = X < 0 ? 0 : X >= sw ? sw - 1 : X; Y = Y < 0 ? 0 : Y >= sh ? sh - 1 : Y; v += g[(Y * sw + X) * 4 + k] * (e & 1 ? fx : 1 - fx) * (e >> 1 ? fy : 1 - fy); }
+            T[t].p[4L * (j * T[t].w + i) + k] = (uint8_t)(v + .5f); } }
+    free(g); }
 void gfx_clear(void) { if (shot) for (int i = 0; i < FW * FH; i++) { memset(fb + i * 4, 0, 3); fb[i * 4 + 3] = 255; } }
 static void texel(const GfxUniforms *u, int t, int r, int x, int y, float *o) { x = x < 0 ? 0 : x >= T[t].w ? T[t].w - 1 : x; y = y < 0 ? 0 : y >= T[t].h ? T[t].h - 1 : y; const uint8_t *p = T[t].p + 4L * (y * T[t].w + x);
     if (u->ramp < 0 || !r || !T[r].p) { for (int i = 0; i < 4; i++) o[i] = p[i] / 255.f; return; } int k = (int)(p[0] / u->indexDiv + .5f) + 31 - u->rampFade; float a = p[u->indexAlpha == 1 ? 1 : 3] / 255.f; const uint8_t *q = T[r].p + 4L * (u->ramp * T[r].w + (k < 0 ? 0 : k >= T[r].w ? T[r].w - 1 : k)); for (int i = 0; i < 3; i++) o[i] = q[i] / 255.f * a; o[3] = a; }
