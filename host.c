@@ -64,7 +64,8 @@ static double now_ms(void) { return cap_on ? cap_v + (real_ms() - cap_r0) : real
 static void full(char *p, size_t n, const char *name) { snprintf(p, n, "%s/%s", root, name); }
 // game.pak / arcade.pak (pack.py): tens of thousands of small files in one; opening each on the SD card takes milliseconds
 typedef struct { uint64_t hash, off; uint32_t size, zero; } PakFile; static struct { FILE *f; uint32_t n; PakFile *l; uint64_t id; } paks[2];   // id: the pack's size and time (qbc.bin keys)
-enum { PB = 256 << 10, PBN = 24 }; static struct { int pak; int64_t at; uint32_t used; int len; uint8_t *b; } pb[PBN]; static uint32_t pb_clock;
+// the packs' block cache: 6 MB of blocks of PB bytes (&pakblock=<KB>: another size, the same 6 MB; for measuring on the card)
+static int PB = 256 << 10, PBN = 24; static struct { int pak; int64_t at; uint32_t used; int len; uint8_t *b; } pb[384]; static uint32_t pb_clock;
 #include <sys/statvfs.h>
 static const char *pak_names[] = {"game.pak", "arcade.pak"};
 static void pak_open1(int i) { char p[300]; full(p, sizeof p, pak_names[i]); FILE *f = fopen(p, "rb"); if (!f) return; setvbuf(f, NULL, _IONBF, 0); uint32_t h[4]; if (fread(h, 1, 16, f) != 16 || memcmp(h, "KIPK", 4)) { fclose(f); return; }
@@ -90,13 +91,18 @@ static void pak1_wait(void) { if (!pak1_tried) { pak1_tried = true; pak_open1(1)
 #endif
         } if (strstr(query, "startlog")) say("start: waited %.1f ms for arcade.pak's index", now_ms() - t); }
     if (!pak1_said) { pak1_said = true; if (paks[1].n) say("%s: %u files", pak_names[1], paks[1].n); } }
-static void pak_open(void) { struct statvfs vf; if (!statvfs(root, &vf)) say("free space: %.1f GB", (double)vf.f_bavail * vf.f_frsize / 1e9); pak_open1(0); if (paks[0].n) say("%s: %u files", pak_names[0], paks[0].n); if (strstr(query, "pakwait")) pak1_wait(); }
+static void pak_open(void) { { const char *q = strstr(query, "&pakblock="); int kb = q ? atoi(q + 10) : 0; if (kb >= 16 && kb <= 1024 && !(kb & (kb - 1))) { PB = kb << 10; PBN = (6 << 20) / PB; if (PBN > 384) PBN = 384; } } struct statvfs vf; if (!statvfs(root, &vf)) say("free space: %.1f GB", (double)vf.f_bavail * vf.f_frsize / 1e9); pak_open1(0); if (paks[0].n) say("%s: %u files", pak_names[0], paks[0].n); if (strstr(query, "pakwait")) pak1_wait(); }
 static PakFile *pak_find1(const char *s, int *pak) { bool arc = !strncasecmp(s, "arcade/", 7); uint64_t x = 0xcbf29ce484222325ull; for (; *s; s++) x = (x ^ (uint8_t)*s) * 0x100000001b3ull;
     for (int i = 0; i < 2; i++) { if (i == 1) { if (!arc) break; pak1_wait(); } uint32_t a = 0, b = paks[i].n; while (a < b) { uint32_t m = (a + b) / 2; if (paks[i].l[m].hash < x) a = m + 1; else b = m; } if (a < paks[i].n && paks[i].l[a].hash == x) { *pak = i; return &paks[i].l[a]; } } return NULL; }
 static PakFile *pak_find(const char *s, int *pak) { PakFile *f = pak_find1(s, pak); if (f || !paks[0].n) return f; char l[768]; int i = 0; for (; s[i] && i < 767; i++) l[i] = s[i] >= 'A' && s[i] <= 'Z' ? s[i] + 32 : s[i]; l[i] = 0; return pak_find1(l, pak); }
-static size_t pak_read0(int pak, int64_t at, uint8_t *d, size_t len) { size_t got = 0; if (len >= PB) { fseeko(paks[pak].f, at, SEEK_SET); return fread(d, 1, len, paks[pak].f); }
+// what the packs cost on the card, in workStats ("packs": reads, MB, ms spent in them). One read at a time: each costs ~2.3 ms
+// on the card before its first byte and the card serves one at a time (overlapped from several files, the same loads took as long
+// and each read longer); 256 KB blocks read 291 times / 81.8 MB in 1.41 s for a KI2 fight, 32 KB ones 802 / 49.1 MB in 2.27 s
+static int pak_io_n; static double pak_io_ms, pak_io_b;
+static size_t pak_fread(void *d, size_t len, FILE *f) { double t = real_ms(); size_t r = fread(d, 1, len, f); pak_io_ms += real_ms() - t; pak_io_b += r; pak_io_n++; return r; }
+static size_t pak_read0(int pak, int64_t at, uint8_t *d, size_t len) { size_t got = 0; if (len >= PB) { fseeko(paks[pak].f, at, SEEK_SET); return pak_fread(d, len, paks[pak].f); }
     while (got < len) { int64_t o = (at + got) / PB * PB; int k = 0; for (int i = 0; i < PBN; i++) { if (pb[i].b && pb[i].pak == pak && pb[i].at == o) { k = i; goto have; } if (pb[i].used < pb[k].used) k = i; }
-        if (!pb[k].b) pb[k].b = malloc(PB); fseeko(paks[pak].f, o, SEEK_SET); pb[k].len = (int)fread(pb[k].b, 1, PB, paks[pak].f); pb[k].pak = pak; pb[k].at = o;
+        if (!pb[k].b) pb[k].b = malloc(PB); fseeko(paks[pak].f, o, SEEK_SET); pb[k].len = (int)pak_fread(pb[k].b, PB, paks[pak].f); pb[k].pak = pak; pb[k].at = o;
         have: pb[k].used = ++pb_clock; int q = (int)(at + got - o), m = pb[k].len - q; if (m <= 0) break; if ((size_t)m > len - got) m = (int)(len - got); memcpy(d + got, pb[k].b + q, m); got += m; } return got; }
 #ifdef __SWITCH__
 static Mutex pak_m;
@@ -227,18 +233,18 @@ static JSValue js_inflate(JSContext *c, JSValueConst t, int n, JSValueConst *v) 
     size_t size = u; uint8_t *d = unzip(b + off, z, -15, &size); if (!d) return JS_ThrowTypeError(c, "bad deflate data"); return JS_NewArrayBuffer(c, ext_(d), u, 0, plain_free, NULL, false); }
 
 // ---- images: Bitmap {width, height, close(), pixels()}, RGBA with alpha multiplied in ----
-typedef struct { int w, h; uint8_t *px; } Bitmap;
+typedef struct { int w, h; uint8_t *px; int busy; bool closing; } Bitmap;   // busy: picture jobs reading px (close() then waits for them)
 static JSClassID bitmap_id;
 static long bitmap_bytes;
 static void bitmap_drop(Bitmap *b) { if (b->px) { bitmap_bytes -= 4L * b->w * b->h; free(b->px); b->px = NULL; } }
 static void bitmap_final(JSRuntime *rt, JSValueConst v) { Bitmap *b = JS_GetOpaque(v, bitmap_id); if (b) { bitmap_drop(b); free(b); } }
 static const JSClassDef bitmap_class = {"ImageBitmap", .finalizer = bitmap_final};
 static JSValue bitmap_new(JSContext *c, int w, int h, uint8_t *px) {
-    Bitmap *b = malloc(sizeof *b); b->w = w; b->h = h; b->px = px; bitmap_bytes += 4L * w * h;
+    Bitmap *b = calloc(1, sizeof *b); b->w = w; b->h = h; b->px = px; bitmap_bytes += 4L * w * h;
     JSValue o = JS_NewObjectClass(c, bitmap_id); JS_SetOpaque(o, b);
     JS_SetPropertyStr(c, o, "width", JS_NewInt32(c, w)); JS_SetPropertyStr(c, o, "height", JS_NewInt32(c, h)); return o;
 }
-static JSValue js_bitmap_close(JSContext *c, JSValueConst t, int n, JSValueConst *v) { Bitmap *b = JS_GetOpaque(t, bitmap_id); if (b) bitmap_drop(b); return JS_UNDEFINED; }
+static JSValue js_bitmap_close(JSContext *c, JSValueConst t, int n, JSValueConst *v) { Bitmap *b = JS_GetOpaque(t, bitmap_id); if (b) { if (b->busy) b->closing = true; else bitmap_drop(b); } return JS_UNDEFINED; }
 static JSValue js_bitmap_pixels(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
     Bitmap *b = JS_GetOpaque(t, bitmap_id); return b && b->px ? JS_NewArrayBufferCopy(c, b->px, 4L * b->w * b->h) : JS_NULL; }
 static void premultiply(uint8_t *d, const uint8_t *s, size_t px) {
@@ -261,7 +267,10 @@ static JSClassID sound_id; static void sound_free(JSRuntime *rt, JSValue v) { So
 static JSClassDef sound_class = {"Sound", .finalizer = sound_free};
 static JSValue sound_new(JSContext *c, Sound *s) { JSValue o = JS_NewObjectClass(c, sound_id); JS_SetOpaque(o, s); JS_SetPropertyStr(c, o, "length", JS_NewInt32(c, s->len)); JS_SetPropertyStr(c, o, "rate", JS_NewInt32(c, s->rate)); JS_SetPropertyStr(c, o, "channels", JS_NewInt32(c, s->ch)); return o; }
 // decode queue
-typedef struct Job { struct Job *next; int id, kind, w, h; double ratio; Sound *snd, *from; size_t len; uint8_t *in, *out; } Job;
+typedef struct Job { struct Job *next; int id, kind, w, h; double ratio; Sound *snd, *from; size_t len; uint8_t *in, *out; JSValue hold; } Job;   // hold: kind 7's source, kept from the main thread
+// kind 7 (nx.pictureAsync): js_picture's smooth path and js_tone's colour filters for one picture, on a worker
+typedef struct { Bitmap *bm; int sw, sh, nx, ny, tones; bool has_q; Shape q; double X, Y, w, h; float m[]; } PicJob;
+static void picture_smooth(uint8_t *d, int W, int H, const uint8_t *s, int sw, int sh, double X, double Y, double w, double h, int nx, int ny, const Shape *q); static void tone_px(uint8_t *d, size_t l, const float *m);
 static Job *todo, **todo_end = &todo, *done_; static int workers = 3, working;
 #ifdef __SWITCH__
 static Mutex lock_; static CondVar cv; static Thread th[3];
@@ -293,14 +302,15 @@ static void decode(Job *j) { int k;
         free(j->in); j->in = NULL; free(path); return; }
     if (j->kind == 4) { uint8_t *d = malloc(j->len + 1); j->out = d; if (d) j->len = pak_read(j->w, (int64_t)j->ratio, d, j->len); else j->len = 0; return; }
     if (j->kind == 5) { const uint8_t *b = j->in; size_t len = j->len, size = b[len - 4] | b[len - 3] << 8 | b[len - 2] << 16 | (uint32_t)b[len - 1] << 24; j->out = unzip(b, len, 31, &size); j->len = j->out ? size : 0; free(j->in); j->in = NULL; return; }
+    if (j->kind == 7) { PicJob *p = (PicJob *)j->in; size_t n = (size_t)j->w * j->h * 4; uint8_t *d = calloc(n, 1); if (d) { picture_smooth(d, j->w, j->h, p->bm->px, p->sw, p->sh, p->X, p->Y, p->w, p->h, p->nx, p->ny, p->has_q ? &p->q : NULL); for (int i = 0; i < p->tones; i++) tone_px(d, n, p->m + 12 * i); } j->out = d; j->len = d ? n : 0; return; }   // j->in stays: decoded() lets the source go
     if (j->kind == 2) { j->snd = calloc(1, sizeof *j->snd); j->snd->refs = 1; sound_pitch(j->snd, j->from, j->ratio); sound_count(j->snd); sound_unref(j->from); return; }
     uint8_t *p = webp(j->in, j->len, &j->w, &j->h); if (!p) p = stbi_load_from_memory(j->in, (int)j->len, &j->w, &j->h, &k, 4); free(j->in); j->in = NULL; if (p) premultiply(p, p, (size_t)j->w * j->h); j->out = p; }
 static double wk_ms[8], wk_wait[8]; static int wk_n[8]; static double wk_in[8];   // worker time per job kind (nx.workStats)
 // sounds (decode, pitch) go in a lane of their own that the workers take first: a fighter's 280 short sounds no longer queue behind
 // the stage's big pictures (the Museum's: the fight's audio waited 3 s). ?nofastsnd: one lane
 static Job *fast_, **fast_end_ = &fast_;
-static void work(void) { for (;;) { LOCK; while (!todo && !fast_) WAIT; Job *j; if (fast_) { j = fast_; fast_ = j->next; if (!fast_) fast_end_ = &fast_; } else { j = todo; todo = j->next; if (!todo) todo_end = &todo; } UNLOCK; if (j->id < 0) return; LOCK; working++; UNLOCK; int kd = j->kind & 7; double in = (double)j->len, t0 = now_ms(); decode(j); double dt = now_ms() - t0; LOCK; wk_ms[kd] += dt; wk_n[kd]++; wk_in[kd] += in; working--; j->next = done_; done_ = j; UNLOCK; } }
-static JSValue js_work_stats(JSContext *c, JSValueConst t, int n, JSValueConst *v) { char b[400]; int o = 0; LOCK; for (int k = 0; k < 8; k++) if (wk_n[k]) o += snprintf(b + o, sizeof b - o, "%skind %d: %d jobs %.0f ms %.1f MB in", o ? ", " : "", k, wk_n[k], wk_ms[k], wk_in[k] / 1048576), wk_n[k] = 0, wk_ms[k] = wk_in[k] = 0; UNLOCK; b[o] = 0; return JS_NewString(c, b); }
+static void work(void) { for (;;) { LOCK; while (!todo && !fast_) WAIT; Job *j; if (fast_) { j = fast_; fast_ = j->next; if (!fast_) fast_end_ = &fast_; } else { j = todo; todo = j->next; if (!todo) todo_end = &todo; } UNLOCK; if (j->id < 0) return; LOCK; working++; UNLOCK; int kd = j->kind & 7; double in = j->len == SIZE_MAX ? 0 : (double)j->len, t0 = now_ms();   /* SIZE_MAX: a whole file, size not known yet */ decode(j); double dt = now_ms() - t0; LOCK; wk_ms[kd] += dt; wk_n[kd]++; wk_in[kd] += in; working--; j->next = done_; done_ = j; UNLOCK; } }
+static JSValue js_work_stats(JSContext *c, JSValueConst t, int n, JSValueConst *v) { char b[400]; int o = 0; LOCK; for (int k = 0; k < 8; k++) if (wk_n[k]) o += snprintf(b + o, sizeof b - o, "%skind %d: %d jobs %.0f ms %.1f MB in", o ? ", " : "", k, wk_n[k], wk_ms[k], wk_in[k] / 1048576), wk_n[k] = 0, wk_ms[k] = wk_in[k] = 0; UNLOCK; PAK_LOCK; if (pak_io_n) o += snprintf(b + o, sizeof b - o, "%spacks: %d reads %.1f MB in %.0f ms", o ? ", " : "", pak_io_n, pak_io_b / 1048576, pak_io_ms); pak_io_n = 0; pak_io_ms = pak_io_b = 0; PAK_UNLOCK; b[o] = 0; return JS_NewString(c, b); }
 #ifdef __SWITCH__
 static void worker(void *a) { work(); }
 #else
@@ -343,7 +353,8 @@ static JSValue js_decode(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
 static JSValue js_decoded(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // decoded(fn): fn(id, Bitmap | null) for each finished one
     LOCK; Job *l = done_; done_ = NULL; UNLOCK; int k = 0;
     while (l) { Job *j = l; l = j->next; JSValue a[2] = {JS_NewInt32(c, j->id), j->kind == 6 ? JS_NewBool(c, j->len != 0) : j->kind >= 3 ? (j->out ? JS_NewArrayBuffer(c, ext_(j->out), j->len, 0, plain_free, NULL, false) : JS_NULL) : j->snd ? sound_new(c, j->snd) : j->out ? bitmap_new(c, j->w, j->h, j->out) : JS_NULL};
-        JSValue r = JS_Call(c, v[0], JS_UNDEFINED, 2, a); JS_FreeValue(c, a[1]); if (JS_IsException(r)) JS_FreeValue(c, JS_GetException(c)); else JS_FreeValue(c, r); free(j); k++; }
+        JSValue r = JS_Call(c, v[0], JS_UNDEFINED, 2, a); JS_FreeValue(c, a[1]); if (JS_IsException(r)) JS_FreeValue(c, JS_GetException(c)); else JS_FreeValue(c, r);
+        if (j->kind == 7) { Bitmap *b = ((PicJob *)j->in)->bm; if (!--b->busy && b->closing) bitmap_drop(b); free(j->in); JS_FreeValue(c, j->hold); } free(j); k++; }
     return JS_NewInt32(c, k); }
 
 static JSValue js_sound_decode(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // soundDecode(id, bytes)
@@ -495,6 +506,18 @@ static JSValue js_picture(JSContext *c, JSValueConst t, int n, JSValueConst *v) 
             for (int j = 0; j < ny; j++) for (int i = 0; i < nx; i++) { double fx = (px + (i + .5) / nx - .5) * ux, fy = (py + (j + .5) / ny - .5) * uy; if (!smooth) { int a = fx, b = fy; a = a < 0 ? 0 : a >= sw ? sw - 1 : a; b = b < 0 ? 0 : b >= sh ? sh - 1 : b; for (int m = 0; m < 4; m++) o[m] += s[((size_t)b * sw + a) * 4 + m]; continue; }
                 fx -= .5; fy -= .5; int a = floor(fx), b = floor(fy); float gx = fx - a, gy = fy - b; for (int e = 0; e < 4; e++) { int A = a + (e & 1), B = b + (e >> 1); float z = ((e & 1) ? gx : 1 - gx) * ((e >> 1) ? gy : 1 - gy); A = A < 0 ? 0 : A >= sw ? sw - 1 : A; B = B < 0 ? 0 : B >= sh ? sh - 1 : B; for (int m = 0; m < 4; m++) o[m] += z * s[((size_t)B * sw + A) * 4 + m]; } }
             uint8_t *e = d + ((size_t)y * W + x) * 4; float g = cv / (nx * ny), i = 1 - o[3] * g / 255; for (int m = 0; m < 4; m++) { float z = o[m] * g + e[m] * i + .5f; e[m] = z > 255 ? 255 : z; } } } return JS_UNDEFINED; }
+// pictureAsync(id, w, h, image, x, y, width, height, keep shape | null, [12-float tones] | null): picture(…, false, false, shape, true)
+// then tone() for each, into new pixels on a decode worker (the title's disclaimer: 1536 x 1024 to 960 x 720 under the stage's
+// contrast filter, ~90 ms of one frame on the Switch); decoded() hands back an ArrayBuffer of w x h premultiplied pixels.
+// false: not a decoded image (then in place). The image stays alive, and its close() waits, until the job is handed back
+static JSValue js_picture_async(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
+    JSValue src = JS_DupValue(c, v[3]); Bitmap *b = JS_GetOpaque(src, bitmap_id); if (!b) { JSValue k = JS_GetPropertyStr(c, v[3], "bitmap_"); JS_FreeValue(c, src); src = k; b = JS_GetOpaque(src, bitmap_id); }
+    int W = NUM(1), H = NUM(2), L = 0; double X = NUM(4), Y = NUM(5), w = NUM(6), h = NUM(7); if (JS_IsArray(v[9])) { int64_t m = 0; JS_GetLength(c, v[9], &m); L = (int)m; }
+    if (!b || !b->px || b->closing || W <= 0 || H <= 0 || W > 8192 || H > 8192 || !(w > 0) || !(h > 0) || L > 8) { JS_FreeValue(c, src); return JS_FALSE; }
+    PicJob *p = calloc(1, sizeof *p + sizeof(float) * 12 * L); p->bm = b; p->sw = b->w; p->sh = b->h; p->X = X; p->Y = Y; p->w = w; p->h = h; p->has_q = shape_of(c, v[8], &p->q) != NULL;
+    double ux = b->w / w, uy = b->h / h; p->nx = ux > 1 ? (int)ceil(ux) : 1; p->ny = uy > 1 ? (int)ceil(uy) : 1; if (p->nx > 8) p->nx = 8; if (p->ny > 8) p->ny = 8;
+    for (int i = 0; i < L; i++) { JSValue e = JS_GetPropertyUint32(c, v[9], i); size_t l; float *f = JS_IsObject(e) ? (float *)bytes_of(c, e, &l) : NULL; if (f && l >= 48) memcpy(p->m + 12 * p->tones++, f, 48); JS_FreeValue(c, e); }
+    Job *j = calloc(1, sizeof *j); JS_ToInt32(c, &j->id, v[0]); j->kind = 7; j->w = W; j->h = H; j->len = (size_t)b->w * b->h * 4; j->in = (uint8_t *)p; j->hold = src; b->busy++; push(j); return JS_TRUE; }
 static JSValue js_stain(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // stain(dst, w, h, x, y, alpha, aw, ah, r, g, b, a, sigma): coverage in one colour, blurred for shadows
     size_t l, al; uint8_t *d = bytes_of(c, v[0], &l), *a = bytes_of(c, v[5], &al); int W = NUM(1), H = NUM(2), x0 = NUM(3), y0 = NUM(4), w = NUM(6), h = NUM(7); float col[4] = {NUM(8), NUM(9), NUM(10), NUM(11)}; double sg = NUM(12); if (!d || !a || al < (size_t)w * h) return JS_UNDEFINED; uint8_t *own = NULL;
     if (sg > .3) { int m = ceil(sg * 3); own = calloc((size_t)(w + 2 * m) * (h + 2 * m), 1); for (int y = 0; y < h; y++) memcpy(own + (size_t)(y + m) * (w + 2 * m) + m, a + (size_t)y * w, w); w += 2 * m; h += 2 * m; x0 -= m; y0 -= m; blur_alpha(own, w, h, sg); a = own; }
@@ -525,8 +548,9 @@ static JSValue js_feather(JSContext *c, JSValueConst t, int n, JSValueConst *v) 
 static JSValue js_alpha(JSContext *c, JSValueConst t, int n, JSValueConst *v) { size_t l; uint8_t *d = bytes_of(c, v[0], &l); uint8_t *o = malloc(l / 4 + 1); for (size_t i = 0; i < l / 4; i++) o[i] = d[i * 4 + 3]; JSValue r = JS_NewArrayBufferCopy(c, o, l / 4); free(o); return r; }   // alpha(pixels) -> coverage
 static JSValue js_tone(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // tone(pixels, 12 floats): CSS colour filters, rows of r g b offset, on premultiplied pixels
     size_t l, k; uint8_t *d = bytes_of(c, v[0], &l); float *m = (float *)bytes_of(c, v[1], &k); if (!d || !m || k < 48) return JS_UNDEFINED;
-    // a pixel like the one before it gets the same answer (runs of one colour are most of a page's pictures)
-    uint32_t was = 0, got = 0; for (size_t i = 0; i + 3 < l; i += 4) { uint32_t p; memcpy(&p, d + i, 4); if (p == was) { memcpy(d + i, &got, 4); continue; } was = p; float r = d[i], g = d[i + 1], b = d[i + 2], a = d[i + 3]; if (a) for (int j = 0; j < 3; j++) { float x = m[j * 4] * r + m[j * 4 + 1] * g + m[j * 4 + 2] * b + m[j * 4 + 3] * a; d[i + j] = x < 0 ? 0 : x > a ? a : x + .5f; } memcpy(&got, d + i, 4); } return JS_UNDEFINED; }
+    tone_px(d, l, m); return JS_UNDEFINED; }
+static void tone_px(uint8_t *d, size_t l, const float *m) {   // a pixel like the one before it gets the same answer (runs of one colour are most of a page's pictures)
+    uint32_t was = 0, got = 0; for (size_t i = 0; i + 3 < l; i += 4) { uint32_t p; memcpy(&p, d + i, 4); if (p == was) { memcpy(d + i, &got, 4); continue; } was = p; float r = d[i], g = d[i + 1], b = d[i + 2], a = d[i + 3]; if (a) for (int j = 0; j < 3; j++) { float x = m[j * 4] * r + m[j * 4 + 1] * g + m[j * 4 + 2] * b + m[j * 4 + 3] * a; d[i + j] = x < 0 ? 0 : x > a ? a : x + .5f; } memcpy(&got, d + i, 4); } }
 static int H; static JSValue js_texture(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // texture(0 | number, w, h, premultiplied pixels) or texture(0 | number, 0, 0, picture) -> number
     int x = NUM(0), w = NUM(1), h = NUM(2); const uint8_t *p; if (!x) x = gfx_tex_new(); size_t l; if (w) p = bytes_of(c, v[3], &l); else { bool was = unpack_premul; unpack_premul = true; p = source(c, v[3], &w, &h); unpack_premul = was; } if (p && w > 0 && h > 0) { gfx_tex_image(x, w, h, p); gfx_tex_filter(x, true); } return JS_NewInt32(c, x); }
 static JSValue js_backdrop(JSContext *c, JSValueConst t, int n, JSValueConst *v) { gfx_backdrop(NUM(0), NUM(1), NUM(2), NUM(3), NUM(4)); return JS_UNDEFINED; }   // backdrop(texture, x, y, w, h): screen pixels, blurred (4:3 sides)
@@ -819,6 +843,7 @@ static void cap_step(double waited) {   // after a frame's picture went up
     double p = cap_v + w, s = ceil(p / T - 1e-3) * T, next = p > cap_prev_s ? p : cap_prev_s; if (s < cap_prev_s + T) s = cap_prev_s + T; cap_prev_s = s;
     LOCK; audio_mix_to((next - cap_a0) / 1000); if (cap_rec) cap_write(gfx_capture_wait(), s, w); UNLOCK;
     cap_v = next; cap_r0 = real_ms(); if (cap_rec) cap_spent += cap_r0 - r; }
+static JSValue js_shot(JSContext *c, JSValueConst t, int n, JSValueConst *v) { gfx_shot(); return JS_UNDEFINED; }   // shot(): PC, the next frame to KI_SHOT_DIR (gfx_null.c), for comparisons
 static JSValue js_capture(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // capture(on, name) -> recording?
     if (JS_ToBool(c, v[0])) { const char *s = n > 1 && JS_IsString(v[1]) ? JS_ToCString(c, v[1]) : NULL; cap_start(s); if (s) JS_FreeCString(c, s); } else cap_stop(); return JS_NewBool(c, cap_rec); }
 #define I(i) ({ int x_ = 0; JS_ToInt32(c, &x_, v[i]); x_; })
@@ -1090,7 +1115,7 @@ static double call_t; static int hang_ms;   // KI_HANG=<ms> (PC): stop any one c
 static FILE *prof; static double prof_t;
 static int prof_frame;   // the frame a profile sample was taken in (prof.txt: ms@frame|stack)
 static void sample(JSContext *c) { double t = now_ms(); static double least; static int from; if (!least) { const char *q = strstr(query, "&prof="); least = q ? atof(q + 6) : 60; q = strstr(query, "&proffrom="); from = q ? atoi(q + 10) : 0; } if (prof_frame < from) return; /* &proffrom=N: only from the Nth frame shown */ if (t - call_t < least || t - prof_t < 2) return; prof_t = t; static JSValue fn; static bool in; if (in) return; in = true; if (!JS_IsObject(fn)) { const char *q = "(() => new Error().stack)"; fn = JS_Eval(c, q, strlen(q), "prof", 0); } JSValue e = JS_UNDEFINED, k = JS_Call(c, fn, JS_UNDEFINED, 0, NULL); in = false; const char *z = JS_ToCString(c, k);
-    if (z) { fprintf(prof, "%.0f@%d|", t - call_t, prof_frame); int lines = 0; static int depth; if (!depth) { const char *d = strstr(query, "&profdepth="); depth = d ? atoi(d + 11) : 7; if (depth < 1) depth = 7; } for (const char *q = z; *q && lines < depth; q++) { if (*q == '\n') { lines++; fputc(';', prof); } else fputc(*q, prof); } fputc('\n', prof); JS_FreeCString(c, z); } JS_FreeValue(c, k); JS_FreeValue(c, e); }
+    if (z) { fprintf(prof, "%.0f@%d|", t - call_t, prof_frame); int lines = 0; static int depth; if (!depth) { const char *d = strstr(query, "&profdepth="); depth = d ? atoi(d + 11) : 7; if (depth < 1) depth = 7; } for (const char *q = z; *q && lines < depth; q++) { if (*q == '\n') { lines++; fputc(';', prof); } else fputc(*q, prof); } fputc('\n', prof); fflush(prof); JS_FreeCString(c, z); }   /* flushed: a run that ends abruptly keeps its samples */ JS_FreeValue(c, k); JS_FreeValue(c, e); }
 static int watchdog(JSContext *c, void *o) { if (prof) sample(c); if (!hang_ms || now_ms() - call_t < hang_ms) return 0; call_t = now_ms(); say("watchdog:"); return 1; }
 static void jobs(JSRuntime *rt) { JSContext *c; int r; call_t = now_ms(); while ((r = JS_ExecutePendingJob(rt, &c))) { if (r < 0) report(c, "promise job"); } }
 #ifdef __SWITCH__
@@ -1117,7 +1142,7 @@ static void game(void *arg) {
 #ifdef MEMTRACE
         , E("bigAllocs", js_big_allocs, 0)
 #endif
-        , E("hash", js_hash, 1), E("gcInfo", js_gc_info, 0), E("capture", js_capture, 2), E("noise", js_noise, 1), E("bitmapBytes", js_bitmaps, 0), E("fill", js_fill, 11), E("blit", js_blit, 15), E("rgb555", js_rgb555, 2), E("alpha555", js_alpha555, 3), E("sprite", js_sprite, 15), E("stage2", js_stage2, 14), E("stage2Run", js_stage2_run, 0), E("skyTiles", js_sky_tiles, 3), E("skyRows", js_sky_rows, 7), E("project1", js_project1, 3), E("stage1", js_stage1, 9), E("stage1Run", js_stage1_run, 0), E("skyLayer", js_sky_layer, 7), E("skyPatch", js_sky_patch, 3), E("tint", js_tint, 2), E("cloud", js_cloud, 10), E("panorama", js_panorama, 5), E("overlay", js_overlay, 4), E("canyon", js_canyon, 5), E("canyonWide", js_canyon_wide, 8), E("springs", js_springs, 5), E("gc", js_gc, 0), E("skyPlan", js_sky_plan, 8), E("planDecode", js_plan_decode, 4), E("beamRow", js_beam_row, 5), E("box", js_box, 1), E("boxPixels", js_box_pixels, 6), E("used", js_used, 1), E("quadVerts", js_quad_verts, 14), E("quadRun", js_quad_run, 8), E("motion", js_motion, 3), E("shares", js_shares, 5), E("soundDecode", js_sound_decode, 2), E("soundPitch", js_sound_pitch, 3), E("soundPeek", js_sound_peek, 3), E("play", js_play, 9), E("gain", js_gain, 3), E("stop", js_stop, 1), E("ended", js_ended, 0), E("atime", js_atime, 0), E("voices", js_voices, 0), E("font", js_font, 1), E("glyphs", js_text_shape, 6), E("ink", js_ink, 10), E("unmultiply", js_unmultiply, 2), E("mips", js_mips, 9), E("arc", js_arc, 6), E("arcBlocks", js_arc_blocks, 1), E("differ", js_differ, 2), E("shape", js_shape, 7), E("dashes", js_dashes, 18), E("polygon", js_polygon, 4), E("side", js_side, 8), E("picture", js_picture, 12), E("stain", js_stain, 13), E("alpha", js_alpha, 1), E("feather", js_feather, 5), E("rle3", js_rle3, 3), E("weather2", js_weather2, 10), E("readAsync", js_read_async, 4), E("gunzipAsync", js_gunzip_async, 2), E("saveGz", js_save_gz, 3), E("ki1Rows", js_ki1_rows, 5), E("ki2Draw", js_ki2_draw, 5), E("workStats", js_work_stats, 0), E("cloudShift", js_cloud_shift, 4), E("tone", js_tone, 2), E("texture", js_texture, 4), E("backdrop", js_backdrop, 5), E("quad", js_quad, 13), E("quads", js_quads, 6), E("path", js_path, 9), E("pour", js_pour, 13), E("clip", js_clip, 8), E("layer", js_layer, 6), E("cut", js_cut, 6), E("fire", js_fire, 6), E("base64", js_base64, 1), E("grain", js_grain, 3), E("sky", js_sky, 11), E("blur", js_blur, 4), E("warp", js_warp, 13)};
+        , E("hash", js_hash, 1), E("gcInfo", js_gc_info, 0), E("capture", js_capture, 2), E("shot", js_shot, 0), E("noise", js_noise, 1), E("bitmapBytes", js_bitmaps, 0), E("fill", js_fill, 11), E("blit", js_blit, 15), E("rgb555", js_rgb555, 2), E("alpha555", js_alpha555, 3), E("sprite", js_sprite, 15), E("stage2", js_stage2, 14), E("stage2Run", js_stage2_run, 0), E("skyTiles", js_sky_tiles, 3), E("skyRows", js_sky_rows, 7), E("project1", js_project1, 3), E("stage1", js_stage1, 9), E("stage1Run", js_stage1_run, 0), E("skyLayer", js_sky_layer, 7), E("skyPatch", js_sky_patch, 3), E("tint", js_tint, 2), E("cloud", js_cloud, 10), E("panorama", js_panorama, 5), E("overlay", js_overlay, 4), E("canyon", js_canyon, 5), E("canyonWide", js_canyon_wide, 8), E("springs", js_springs, 5), E("gc", js_gc, 0), E("skyPlan", js_sky_plan, 8), E("planDecode", js_plan_decode, 4), E("beamRow", js_beam_row, 5), E("box", js_box, 1), E("boxPixels", js_box_pixels, 6), E("used", js_used, 1), E("quadVerts", js_quad_verts, 14), E("quadRun", js_quad_run, 8), E("motion", js_motion, 3), E("shares", js_shares, 5), E("soundDecode", js_sound_decode, 2), E("soundPitch", js_sound_pitch, 3), E("soundPeek", js_sound_peek, 3), E("play", js_play, 9), E("gain", js_gain, 3), E("stop", js_stop, 1), E("ended", js_ended, 0), E("atime", js_atime, 0), E("voices", js_voices, 0), E("font", js_font, 1), E("glyphs", js_text_shape, 6), E("ink", js_ink, 10), E("unmultiply", js_unmultiply, 2), E("mips", js_mips, 9), E("arc", js_arc, 6), E("arcBlocks", js_arc_blocks, 1), E("differ", js_differ, 2), E("shape", js_shape, 7), E("dashes", js_dashes, 18), E("polygon", js_polygon, 4), E("side", js_side, 8), E("picture", js_picture, 12), E("pictureAsync", js_picture_async, 10), E("stain", js_stain, 13), E("alpha", js_alpha, 1), E("feather", js_feather, 5), E("rle3", js_rle3, 3), E("weather2", js_weather2, 10), E("readAsync", js_read_async, 4), E("gunzipAsync", js_gunzip_async, 2), E("saveGz", js_save_gz, 3), E("ki1Rows", js_ki1_rows, 5), E("ki2Draw", js_ki2_draw, 5), E("workStats", js_work_stats, 0), E("cloudShift", js_cloud_shift, 4), E("tone", js_tone, 2), E("texture", js_texture, 4), E("backdrop", js_backdrop, 5), E("quad", js_quad, 13), E("quads", js_quads, 6), E("path", js_path, 9), E("pour", js_pour, 13), E("clip", js_clip, 8), E("layer", js_layer, 6), E("cut", js_cut, 6), E("fire", js_fire, 6), E("base64", js_base64, 1), E("grain", js_grain, 3), E("sky", js_sky, 11), E("blur", js_blur, 4), E("warp", js_warp, 13)};
     JS_SetPropertyFunctionList(c, x, fns, sizeof fns / sizeof *fns);
     gles_query_ = query; gles_install(c, x); JS_SetPropertyStr(c, x, "gl", gl); JS_SetPropertyStr(c, x, "query", JS_NewString(c, query)); JS_SetPropertyStr(c, x, "width", JS_NewInt32(c, W)); JS_SetPropertyStr(c, x, "height", JS_NewInt32(c, H));
     JS_SetPropertyStr(c, x, "maxFrames", JS_NewInt32(c, max_frames)); JS_SetPropertyStr(c, g, "nx", x);
