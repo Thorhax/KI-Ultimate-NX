@@ -9,6 +9,7 @@ const fmt = (a) => a.map(x => x instanceof Error ? x.message + '\n' + (x.stack |
 G.console = { log: (...a) => nx.print(fmt(a)), info: (...a) => nx.print(fmt(a)), debug: noop, trace: noop, warn: (...a) => nx.print('WARN ' + fmt(a)), error: (...a) => nx.print('ERROR ' + fmt(a)), assert: noop, time: noop, timeEnd: noop, group: noop, groupEnd: noop };
 const pendingRejections = new Map();
 G.onRejection_ = (p, r) => pendingRejections.set(p, r);
+if (/&capture|&rec=/.test(nx.query)) { const d0 = Date.now(), p0 = nx.now(); Date.now = () => d0 + Math.floor(nx.now() - p0); }   // recording: dates on the game's clock too
 const t00 = nx.now(); G.performance = { now: () => nx.now() - t00, mark: noop, measure: noop, timeOrigin: Date.now(), getEntriesByName: () => [] };
 
 // ---- timers, frames ----

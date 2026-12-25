@@ -22,5 +22,7 @@ void gfx_tex_copy_screen(int t);                                       // bottom
 void gfx_clear(void);
 void gfx_draw(const GfxUniforms *u, const GfxState *s, int tex0, int tex1, const float *v, int vertices);
 void gfx_present(void);
+void gfx_capture_arm(void);                                              // recording: copy the next presented picture out
+const uint8_t *gfx_capture_wait(void);                                   // ... and wait for it (RGBA, top row first; NULL: none)
 void gfx_stats(char *b, int n);
 double gfx_block_mb(void);                                             // texture memory blocks made so far                                        // and starts counting again

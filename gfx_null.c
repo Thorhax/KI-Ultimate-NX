@@ -33,3 +33,4 @@ void gfx_present(void) {
     static struct timespec n; if (!n.tv_sec) clock_gettime(CLOCK_MONOTONIC, &n); n.tv_nsec += 16666667; if (n.tv_nsec >= 1000000000) { n.tv_nsec -= 1000000000; n.tv_sec++; } struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); if (t.tv_sec > n.tv_sec + 1) n = t; clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &n, NULL); }
 double gfx_block_mb(void) { return 0; }
 void gfx_stats(char *b, int n) { snprintf(b, n, "draws %d verts %d uploads %d (%.1f MB) textures %d", draws, verts, uploads, bytes / 1048576., live); draws = verts = uploads = 0; bytes = 0; }
+void gfx_capture_arm(void) {} const uint8_t *gfx_capture_wait(void) { return shot ? fb : NULL; }   // the PC: only frames drawn in software (KI_SHOT_AT)

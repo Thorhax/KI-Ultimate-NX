@@ -18,6 +18,11 @@ generates `out/arc_ki1.c` / `out/arc_ki2.c` from your own data build, so the NRO
 - `arcgen.js` - turns the game's generated arcade program into C
 - `js/` - boot patches, browser stand-in, touch screen as the mouse (`touch.js`), check modes (`?stagecheck`, `?laycheck`
   (`&stylecold`: styles worked out from nothing too), `?arccheck`, `?dscheck`, `?shadercheck`); `&ftime=N` logs frames over N ms in parts
+- recording mode (for trailers and bug reports): `&rec=NAME` records from the start, `&capture` lets a script start it
+  (`nx.capture(true, NAME)`). Every picture is copied from the GPU and saved as JPEG (`&capq=N`, default 92) to
+  `capture/NAME.<part>.mjpg` with `NAME.idx` (when each picture is shown), and the sound is mixed in step into `NAME.wav`.
+  The game's clock leaves the recording time out, so the files play at full speed while the console runs at about a third
+  of it
 - `pack.py`, `sky.py`, `bake.py` - build the game pack, KI2 skies and baked art
 - `rig/`, `sync.py`, `go.sh`, `quit.sh` - dev-console scripts (FTP login is read from a separate rig.env, never stored here)
 - `third/` - QuickJS-ng (MIT), stb_image / stb_truetype / stb_vorbis (public domain / MIT), dr_wav / dr_flac / dr_mp3 (public domain / MIT-0)
@@ -34,8 +39,8 @@ rift results are sent. Public builds have normal progression.
 ## Third-party code linked
 QuickJS-ng (MIT), stb (public domain / MIT), dr_libs (public domain / MIT-0), libwebp (BSD-3-Clause), libopus
 (BSD-3-Clause); in the Switch build also libnx (ISC), deko3d (zlib), Mesa (MIT; EGL / OpenGL ES with its nouveau
-driver and libdrm_nouveau), mbedTLS (Apache-2.0) and zlib (zlib); in the PC test build OpenSSL (Apache-2.0) and the
-system's EGL / OpenGL ES.
+driver and libdrm_nouveau), mbedTLS (Apache-2.0), libjpeg-turbo (BSD-3-Clause / IJG, recording mode) and zlib (zlib);
+in the PC test build OpenSSL (Apache-2.0) and the system's EGL / OpenGL ES.
 
 Sound files the port reads: WAV, Ogg Vorbis, Ogg Opus, WebM Opus, FLAC and MP3. Not read: AAC (.m4a) and video
 (the game's two video stages are not in its data; a video stage made in the Stage Editor does not load).

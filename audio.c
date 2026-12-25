@@ -133,15 +133,20 @@ static void mix(int16_t *out) {
     clock_ += CHUNK; UNLOCK;
     static float duck = 1; float peak = 0; for (int i = 0; i < CHUNK * 2; i++) if (fabsf(b[i]) > peak) peak = fabsf(b[i]); float want = peak > 32000 ? 32000 / peak : 1, from = duck; duck = want < duck ? want : duck + (want - duck) * .08f;   // limiter
     for (int i = 0; i < CHUNK * 2; i++) { float g = from + (duck - from) * (i >> 1) / CHUNK, s = b[i] * (want < from ? duck : g); out[i] = s > 32767 ? 32767 : s < -32768 ? -32768 : (int16_t)s; } }
+static bool lockstep; static FILE *rec;
+void audio_lockstep(void) { lockstep = true; }
+void audio_record(FILE *f) { rec = f; }
+long audio_samples(void) { return (long)clock_; }
+void audio_mix_to(double sec) { int16_t o[CHUNK * 2]; while (lockstep && clock_ < (int64_t)(sec * RATE)) { mix(o); if (rec) fwrite(o, 1, sizeof o, rec); } }
 #ifdef __SWITCH__
 static void loop(void *a) { while (run) { AudioOutBuffer *o = NULL; unsigned n = 0; if (R_FAILED(audoutWaitPlayFinish(&o, (u32 *)&n, 200000000)) || !o) continue; mix(o->buffer); armDCacheFlush(o->buffer, 4096); audoutAppendAudioOutBuffer(o); } }
-void audio_init(void) { if (R_FAILED(audoutInitialize())) return; audoutStartAudioOut(); mem = aligned_alloc(4096, 4 * 4096); memset(mem, 0, 4 * 4096); run = true; for (int i = 0; i < 4; i++) { ab[i] = (AudioOutBuffer){.buffer = mem + i * 2048, .buffer_size = 4096, .data_size = CHUNK * 4}; armDCacheFlush(ab[i].buffer, 4096); audoutAppendAudioOutBuffer(&ab[i]); }
+void audio_init(void) { if (lockstep) return; if (R_FAILED(audoutInitialize())) return; audoutStartAudioOut(); mem = aligned_alloc(4096, 4 * 4096); memset(mem, 0, 4 * 4096); run = true; for (int i = 0; i < 4; i++) { ab[i] = (AudioOutBuffer){.buffer = mem + i * 2048, .buffer_size = 4096, .data_size = CHUNK * 4}; armDCacheFlush(ab[i].buffer, 4096); audoutAppendAudioOutBuffer(&ab[i]); }
     threadCreate(&th, loop, NULL, NULL, 64 << 10, 0x20, 1); threadStart(&th); }
 void audio_exit(void) { if (!run) return; run = false; threadWaitForExit(&th); threadClose(&th); audoutStopAudioOut(); audoutExit(); }
 #else
 static void *loop(void *a) { struct timespec n; clock_gettime(CLOCK_MONOTONIC, &n); int16_t o[CHUNK * 2]; while (run) { mix(o); if (wav) { fwrite(o, 1, sizeof o, wav); wav_n += sizeof o; } n.tv_nsec += CHUNK * 1000000000L / RATE; if (n.tv_nsec >= 1000000000) { n.tv_nsec -= 1000000000; n.tv_sec++; } clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &n, NULL); } return NULL; }
-void audio_init(void) { if (getenv("KI_WAV")) { wav = fopen(getenv("KI_WAV"), "wb"); char h[44] = {0}; fwrite(h, 1, 44, wav); } run = true; pthread_create(&th, NULL, loop, NULL); }   // PC: no speaker; KI_WAV=<file> keeps what would be heard
-void audio_exit(void) { run = false; pthread_join(th, NULL); if (wav) { uint32_t h[11] = {0x46464952, (uint32_t)wav_n + 36, 0x45564157, 0x20746d66, 16, 0x00020001, RATE, RATE * 4, 0x00100004, 0x61746164, (uint32_t)wav_n}; fseek(wav, 0, SEEK_SET); fwrite(h, 1, 44, wav); fclose(wav); } }
+void audio_init(void) { if (lockstep) return; if (getenv("KI_WAV")) { wav = fopen(getenv("KI_WAV"), "wb"); char h[44] = {0}; fwrite(h, 1, 44, wav); } run = true; pthread_create(&th, NULL, loop, NULL); }   // PC: no speaker; KI_WAV=<file> keeps what would be heard
+void audio_exit(void) { if (!run) return; run = false; pthread_join(th, NULL); if (wav) { uint32_t h[11] = {0x46464952, (uint32_t)wav_n + 36, 0x45564157, 0x20746d66, 16, 0x00020001, RATE, RATE * 4, 0x00100004, 0x61746164, (uint32_t)wav_n}; fseek(wav, 0, SEEK_SET); fwrite(h, 1, 44, wav); fclose(wav); } }
 #endif
 #undef STB_VORBIS_HEADER_ONLY
 #undef L

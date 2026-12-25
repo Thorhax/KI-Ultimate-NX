@@ -50,13 +50,15 @@ static void say(const char *f, ...) {
     printf("%s\n", b); fflush(stdout);
     if (logf_) { fprintf(logf_, "%s\n", b); fflush(logf_); }
 }
-static double now_ms(void) {
+static bool cap_on; static double cap_v, cap_r0;   // &capture: the game's clock leaves out the time spent recording (cap_step)
+static double real_ms(void) {
 #ifdef __SWITCH__
     return armTicksToNs(armGetSystemTick()) / 1e6;
 #else
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
 #endif
 }
+static double now_ms(void) { return cap_on ? cap_v + (real_ms() - cap_r0) : real_ms(); }
 
 // ---- files ----
 static void full(char *p, size_t n, const char *name) { snprintf(p, n, "%s/%s", root, name); }
@@ -776,6 +778,45 @@ static GfxUniforms U; static GfxState S = {1, 0};
 static int unit, bound[2]; static bool scissor_on; static uint8_t *tmp; static size_t tmp_n;
 static float verts[4096 * 6 * GFX_FLOATS];
 static int W = 1280, H = 720;
+// ---- recording (&capture) ----
+// Every picture and the sound as the console would have shown them, for videos: the clock the game sees leaves out the time
+// spent copying and saving (the workers wait meanwhile); a picture goes up at the first vsync after it is ready, one a vsync,
+// with three buffers (the next frame starts once the picture before goes up); the mixer runs in step with the game's clock.
+// nx.capture(true, name) / nx.capture(false), or &rec=<name> from the start. Writes capture/<name>.idx (a line a picture:
+// number, ms it goes up, ms of work, part, offset, bytes), <name>.<part>.mjpg (JPEGs one after another), <name>.wav.
+static bool cap_rec; static double cap_prev_s = -1e9, cap_a0, cap_origin, cap_spent; static int cap_n, cap_part = -1, cap_q = 92; static long cap_bytes, cap_wav_n0; static FILE *cap_f, *cap_idx, *cap_wav; static char cap_name[64];
+#ifdef __SWITCH__
+#include <turbojpeg.h>
+static tjhandle cap_tj; static unsigned char *cap_jpg;
+#endif
+static void cap_part_open(void) { if (cap_f) fclose(cap_f); char p[300], r[128]; snprintf(r, sizeof r, "capture/%s.%d.mjpg", cap_name, ++cap_part); full(p, sizeof p, r); cap_f = fopen(p, "wb"); if (cap_f) setvbuf(cap_f, NULL, _IOFBF, 1 << 20); cap_bytes = 0; }
+static void cap_start(const char *name) {
+    if (!cap_on || cap_rec) return; snprintf(cap_name, sizeof cap_name, "%s", name && *name ? name : "clip"); char p[300], r[128]; full(p, sizeof p, "capture"); mkdir(p, 0777);
+    snprintf(r, sizeof r, "capture/%s.idx", cap_name); full(p, sizeof p, r); cap_idx = fopen(p, "w"); snprintf(r, sizeof r, "capture/%s.wav", cap_name); full(p, sizeof p, r); cap_wav = fopen(p, "wb");
+    if (!cap_idx || !cap_wav) { say("capture: cannot write %s", p); if (cap_idx) fclose(cap_idx); if (cap_wav) fclose(cap_wav); cap_idx = cap_wav = NULL; return; }
+    static const char hdr[44]; fwrite(hdr, 1, 44, cap_wav); setvbuf(cap_wav, NULL, _IOFBF, 256 << 10); cap_wav_n0 = audio_samples(); cap_origin = cap_a0 + cap_wav_n0 * 1000.0 / 48000;
+    fprintf(cap_idx, "# ki-port capture %dx%d jpeg q%d: picture, ms it goes up (from the sound's start, 48 kHz stereo), ms of work, part, offset, bytes\n", W, H, cap_q);
+    cap_part = -1; cap_n = 0; cap_part_open(); audio_record(cap_wav); cap_rec = true; say("capture: recording %s", cap_name); }
+static void cap_stop(void) {
+    if (!cap_rec) return; cap_rec = false; audio_record(NULL); long n = (audio_samples() - cap_wav_n0) * 4; uint32_t h[11] = {0x46464952, (uint32_t)n + 36, 0x45564157, 0x20746d66, 16, 0x00020001, 48000, 48000 * 4, 0x00100004, 0x61746164, (uint32_t)n};
+    fseek(cap_wav, 0, SEEK_SET); fwrite(h, 1, 44, cap_wav); fclose(cap_wav); fclose(cap_idx); if (cap_f) fclose(cap_f); cap_wav = cap_idx = cap_f = NULL; say("capture: %s done, %d pictures, %.1f s of sound, recording took %.1f ms a picture", cap_name, cap_n, n / 4 / 48000., cap_spent / (cap_n ? cap_n : 1)); cap_spent = 0; }
+static void cap_write(const uint8_t *px, double s, double w) {
+    unsigned long n = 0;
+#ifdef __SWITCH__
+    if (!px) return; if (!cap_tj) { cap_tj = tjInitCompress(); cap_jpg = tjAlloc((int)tjBufSize(W, H, TJSAMP_444)); }
+    if (!cap_f || cap_bytes > (3000L << 20)) cap_part_open(); if (!cap_f || !cap_tj || !cap_jpg) return;
+    unsigned char *o = cap_jpg; n = tjBufSize(W, H, TJSAMP_444); if (tjCompress2(cap_tj, px, W, W * 4, H, TJPF_RGBX, &o, &n, TJSAMP_444, cap_q, TJFLAG_NOREALLOC)) return; fwrite(o, 1, n, cap_f);
+#else
+    (void)px;   // the PC: the timing only
+#endif
+    fprintf(cap_idx, "%d %.3f %.3f %d %ld %lu\n", cap_n++, s - cap_origin, w, cap_part, cap_bytes, n); cap_bytes += (long)n; }
+static void cap_step(double waited) {   // after a frame's picture went up
+    const double T = 1000.0 / 60; double r = real_ms(), w = r - cap_r0 - waited; if (w < 0) w = 0;
+    double p = cap_v + w, s = ceil(p / T - 1e-3) * T, next = p > cap_prev_s ? p : cap_prev_s; if (s < cap_prev_s + T) s = cap_prev_s + T; cap_prev_s = s;
+    LOCK; audio_mix_to((next - cap_a0) / 1000); if (cap_rec) cap_write(gfx_capture_wait(), s, w); UNLOCK;
+    cap_v = next; cap_r0 = real_ms(); if (cap_rec) cap_spent += cap_r0 - r; }
+static JSValue js_capture(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // capture(on, name) -> recording?
+    if (JS_ToBool(c, v[0])) { const char *s = n > 1 && JS_IsString(v[1]) ? JS_ToCString(c, v[1]) : NULL; cap_start(s); if (s) JS_FreeCString(c, s); } else cap_stop(); return JS_NewBool(c, cap_rec); }
 #define I(i) ({ int x_ = 0; JS_ToInt32(c, &x_, v[i]); x_; })
 #define F(i) ({ double x_ = 0; JS_ToFloat64(c, &x_, v[i]); (float)x_; })
 #define GLF(name) static JSValue name(JSContext *c, JSValueConst t, int n, JSValueConst *v)
@@ -1072,7 +1113,7 @@ static void game(void *arg) {
 #ifdef MEMTRACE
         , E("bigAllocs", js_big_allocs, 0)
 #endif
-        , E("hash", js_hash, 1), E("gcInfo", js_gc_info, 0), E("noise", js_noise, 1), E("bitmapBytes", js_bitmaps, 0), E("fill", js_fill, 11), E("blit", js_blit, 15), E("rgb555", js_rgb555, 2), E("alpha555", js_alpha555, 3), E("sprite", js_sprite, 15), E("stage2", js_stage2, 14), E("stage2Run", js_stage2_run, 0), E("skyTiles", js_sky_tiles, 3), E("skyRows", js_sky_rows, 7), E("project1", js_project1, 3), E("stage1", js_stage1, 9), E("stage1Run", js_stage1_run, 0), E("skyLayer", js_sky_layer, 7), E("skyPatch", js_sky_patch, 3), E("tint", js_tint, 2), E("cloud", js_cloud, 10), E("panorama", js_panorama, 5), E("overlay", js_overlay, 4), E("canyon", js_canyon, 5), E("canyonWide", js_canyon_wide, 8), E("springs", js_springs, 5), E("gc", js_gc, 0), E("skyPlan", js_sky_plan, 8), E("planDecode", js_plan_decode, 4), E("beamRow", js_beam_row, 5), E("box", js_box, 1), E("boxPixels", js_box_pixels, 6), E("used", js_used, 1), E("quadVerts", js_quad_verts, 14), E("quadRun", js_quad_run, 8), E("motion", js_motion, 3), E("shares", js_shares, 5), E("soundDecode", js_sound_decode, 2), E("soundPitch", js_sound_pitch, 3), E("soundPeek", js_sound_peek, 3), E("play", js_play, 9), E("gain", js_gain, 3), E("stop", js_stop, 1), E("ended", js_ended, 0), E("atime", js_atime, 0), E("voices", js_voices, 0), E("font", js_font, 1), E("glyphs", js_text_shape, 6), E("ink", js_ink, 10), E("unmultiply", js_unmultiply, 2), E("mips", js_mips, 9), E("arc", js_arc, 6), E("arcBlocks", js_arc_blocks, 1), E("differ", js_differ, 2), E("shape", js_shape, 7), E("dashes", js_dashes, 18), E("polygon", js_polygon, 4), E("side", js_side, 8), E("picture", js_picture, 12), E("stain", js_stain, 13), E("alpha", js_alpha, 1), E("feather", js_feather, 5), E("rle3", js_rle3, 3), E("weather2", js_weather2, 10), E("readAsync", js_read_async, 4), E("gunzipAsync", js_gunzip_async, 2), E("saveGz", js_save_gz, 3), E("ki1Rows", js_ki1_rows, 5), E("ki2Draw", js_ki2_draw, 5), E("workStats", js_work_stats, 0), E("cloudShift", js_cloud_shift, 4), E("tone", js_tone, 2), E("texture", js_texture, 4), E("quad", js_quad, 13), E("quads", js_quads, 6), E("path", js_path, 9), E("pour", js_pour, 13), E("clip", js_clip, 8), E("layer", js_layer, 6), E("cut", js_cut, 6), E("fire", js_fire, 6), E("base64", js_base64, 1), E("grain", js_grain, 3), E("sky", js_sky, 11), E("blur", js_blur, 4), E("warp", js_warp, 13)};
+        , E("hash", js_hash, 1), E("gcInfo", js_gc_info, 0), E("capture", js_capture, 2), E("noise", js_noise, 1), E("bitmapBytes", js_bitmaps, 0), E("fill", js_fill, 11), E("blit", js_blit, 15), E("rgb555", js_rgb555, 2), E("alpha555", js_alpha555, 3), E("sprite", js_sprite, 15), E("stage2", js_stage2, 14), E("stage2Run", js_stage2_run, 0), E("skyTiles", js_sky_tiles, 3), E("skyRows", js_sky_rows, 7), E("project1", js_project1, 3), E("stage1", js_stage1, 9), E("stage1Run", js_stage1_run, 0), E("skyLayer", js_sky_layer, 7), E("skyPatch", js_sky_patch, 3), E("tint", js_tint, 2), E("cloud", js_cloud, 10), E("panorama", js_panorama, 5), E("overlay", js_overlay, 4), E("canyon", js_canyon, 5), E("canyonWide", js_canyon_wide, 8), E("springs", js_springs, 5), E("gc", js_gc, 0), E("skyPlan", js_sky_plan, 8), E("planDecode", js_plan_decode, 4), E("beamRow", js_beam_row, 5), E("box", js_box, 1), E("boxPixels", js_box_pixels, 6), E("used", js_used, 1), E("quadVerts", js_quad_verts, 14), E("quadRun", js_quad_run, 8), E("motion", js_motion, 3), E("shares", js_shares, 5), E("soundDecode", js_sound_decode, 2), E("soundPitch", js_sound_pitch, 3), E("soundPeek", js_sound_peek, 3), E("play", js_play, 9), E("gain", js_gain, 3), E("stop", js_stop, 1), E("ended", js_ended, 0), E("atime", js_atime, 0), E("voices", js_voices, 0), E("font", js_font, 1), E("glyphs", js_text_shape, 6), E("ink", js_ink, 10), E("unmultiply", js_unmultiply, 2), E("mips", js_mips, 9), E("arc", js_arc, 6), E("arcBlocks", js_arc_blocks, 1), E("differ", js_differ, 2), E("shape", js_shape, 7), E("dashes", js_dashes, 18), E("polygon", js_polygon, 4), E("side", js_side, 8), E("picture", js_picture, 12), E("stain", js_stain, 13), E("alpha", js_alpha, 1), E("feather", js_feather, 5), E("rle3", js_rle3, 3), E("weather2", js_weather2, 10), E("readAsync", js_read_async, 4), E("gunzipAsync", js_gunzip_async, 2), E("saveGz", js_save_gz, 3), E("ki1Rows", js_ki1_rows, 5), E("ki2Draw", js_ki2_draw, 5), E("workStats", js_work_stats, 0), E("cloudShift", js_cloud_shift, 4), E("tone", js_tone, 2), E("texture", js_texture, 4), E("quad", js_quad, 13), E("quads", js_quads, 6), E("path", js_path, 9), E("pour", js_pour, 13), E("clip", js_clip, 8), E("layer", js_layer, 6), E("cut", js_cut, 6), E("fire", js_fire, 6), E("base64", js_base64, 1), E("grain", js_grain, 3), E("sky", js_sky, 11), E("blur", js_blur, 4), E("warp", js_warp, 13)};
     JS_SetPropertyFunctionList(c, x, fns, sizeof fns / sizeof *fns);
     gles_query_ = query; gles_install(c, x); JS_SetPropertyStr(c, x, "gl", gl); JS_SetPropertyStr(c, x, "query", JS_NewString(c, query)); JS_SetPropertyStr(c, x, "width", JS_NewInt32(c, W)); JS_SetPropertyStr(c, x, "height", JS_NewInt32(c, H));
     JS_SetPropertyStr(c, x, "maxFrames", JS_NewInt32(c, max_frames)); JS_SetPropertyStr(c, g, "nx", x);
@@ -1122,10 +1163,12 @@ static void game(void *arg) {
 #endif
             lw_sleep += now_ms() - w0;
         } if (d > slow) slow = d;
+        if (cap_rec) gfx_capture_arm();
         double tp = now_ms(); gfx_present();
         { static double ft = -1, last; if (ft < 0) { const char *q = strstr(query, "&ftime="); ft = q ? atof(q + 7) : 0; }   // &ftime=N: frames over N ms, in parts
           double e = now_ms(); if (ft > 0 && last > 0 && e - last > ft) say("ftime %d: %.0f ms = before %.0f, script %.0f (gpu waits %.0f), loading window %.0f (longest timers %.0f, pictures %.0f) + asleep %.0f, present %.0f", count, e - last, t - last, d + gfx_waited, gfx_waited, lw_js - lj0, lw_tmax, lw_pmax, lw_sleep - ls0, e - tp);
           last = e; }
+        if (cap_on) cap_step(gfx_waited);
         count++; prof_frame++; if (count == 1 && t_main > 0) { say("start: first picture %.0f ms", now_ms() - t_main); t_main = -1; pak1_start(); } { static int frames_shown; if (++frames_shown == 240) qbc_tidy(false); } { double q = now_ms(); if (q - shown > 25) late++; shown = q; }   // qbc_tidy: once, 4 s in
         static double every; if (!every) { const char *q = strstr(query, "&statms="); every = q ? atof(q + 8) : 5000; if (every < 100) every = 5000; }   // the stats line: every 5 s, or &statms=N
         if (now_ms() - t0 >= every) { char b[300]; gfx_stats(b, sizeof b); JSMemoryUsage m = {0}; static int lines; if (lines++ % 12 == 0) JS_ComputeMemoryUsage(rt, &m);   // walks every object: now and then
@@ -1136,7 +1179,7 @@ static void game(void *arg) {
 #ifdef __SWITCH__
     input_run = false; if (in_ok) { threadWaitForExit(&in_th); threadClose(&in_th); }
 #endif
-    say("leaving"); quit = true; if (prof) fclose(prof); qbc_tidy(true);
+    say("leaving"); quit = true; if (prof) fclose(prof); cap_stop(); qbc_tidy(true);
 }
 #ifdef __SWITCH__
 // hbmenu starts every program in one and the same process: memory that an earlier one marked uncached (for its GPU) and did
@@ -1154,8 +1197,10 @@ int main(int argc, char **argv) {
 #else
     if (argc > 1) snprintf(root, sizeof root, "%s", argv[1]); if (argc > 2) snprintf(query, sizeof query, "%s", argv[2]); if (argc > 3) max_frames = atoi(argv[3]);
 #endif
+    if (strstr(query, "&capture") || strstr(query, "&rec=")) { cap_v = cap_r0 = cap_a0 = real_ms(); cap_on = true; const char *q = strstr(query, "&capq="); if (q && atoi(q + 6) >= 50 && atoi(q + 6) <= 100) cap_q = atoi(q + 6); audio_lockstep(); }   // recording
     bool early = strstr(query, "bgearly"); if (early) qpre_start();   // the read-aheads: else once the shaders are read (the SD card serves one reader at a time)
     char p[300]; full(p, sizeof p, "native/log.txt"); logf_ = fopen(p, "w"); gfx_init(W, H); say("start: graphics %.0f ms", now_ms() - t_main); if (!early) qpre_start(); audio_init(); pak_open(); say("start: sound and packs %.0f ms", now_ms() - t_main);
+    { const char *q = strstr(query, "&rec="); if (q) { char nm[64]; snprintf(nm, sizeof nm, "%.*s", (int)strcspn(q + 5, "&"), q + 5); cap_start(nm); } }
 #ifdef __SWITCH__
     for (int i = 0; i < workers; i++) { threadCreate(&th[i], worker, NULL, NULL, 1 << 20, 0x2D, i % 2 + 1); threadStart(&th[i]); }
     static Thread m; threadCreate(&m, game, NULL, NULL, 8 << 20, 0x2C, 0); threadStart(&m); threadWaitForExit(&m); threadClose(&m);

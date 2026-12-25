@@ -90,7 +90,8 @@ void gfx_init(int w, int h) {
     for (int i = 0; i < FRAMES; i++) { DkCmdBufMaker cm; dkCmdBufMakerDefaults(&cm, dev); fr[i].cmd = dkCmdBufCreate(&cm); fr[i].cmd_mem = mem(CMD, CPU_MEM); fr[i].staging = mem(STAGING, CPU_MEM); fr[i].verts = mem(VERTS, CPU_MEM); }
     dkCmdBufAddMemory(C, fr[0].cmd_mem, 0, CMD); gfx_clear();
 }
-void gfx_exit(void) { dkQueueWaitIdle(queue);
+void gfx_capture_free(void);
+void gfx_exit(void) { dkQueueWaitIdle(queue); gfx_capture_free();
 #ifdef GPU_TRACE
     dkMemBlockDestroy(rep_mem); if (back) dkMemBlockDestroy(back);   // uncached memory not given back slows down the next program
 #endif
@@ -138,6 +139,20 @@ void gfx_draw(const GfxUniforms *u, const GfxState *s, int a, int b, const float
         DkScissor sc = {x0, y0, x1 - x0, y1 - y0}; dkCmdBufSetScissors(C, 0, &sc, 1); last_s = *s; have_s = true; }
     memcpy((char *)dkMemBlockGetCpuAddr(fr[cur].verts) + fr[cur].vt, v, len); dkCmdBufBindVtxBuffer(C, 0, dkMemBlockGetGpuAddr(fr[cur].verts) + fr[cur].vt, len); dkCmdBufDraw(C, DkPrimitive_Triangles, n, 1, 0, 0); fr[cur].vt += len; st.draws++; st.verts += n;
 }
-void gfx_present(void) { bind(); submit(); dkQueuePresentImage(queue, chain, slot); slot = -1; static bool told; if (!told && dkQueueIsInErrorState(queue)) { told = true; deko_log(NULL, "queue", 99, "GPU fault: nothing is drawn from here on"); } cur = (cur + 1) % FRAMES; start(); gfx_clear(); }   // the page does not clear by itself, and a compressed target must be cleared before it is drawn on
+// ---- recording (&capture): the finished picture is copied into CPU memory before it goes up ----
+static DkMemBlock cap_mem, cap_buf; static DkImage cap_img; static bool cap_armed; static int cap_fr = -1;
+void gfx_capture_arm(void) { cap_armed = true; }
+static void capture_cmds(void) {
+    if (!cap_mem) { DkImageLayoutMaker m; dkImageLayoutMakerDefaults(&m, dev); m.flags = DkImageFlags_Usage2DEngine; m.format = DkImageFormat_RGBA8_Unorm; m.dimensions[0] = W; m.dimensions[1] = H; DkImageLayout l; dkImageLayoutInitialize(&l, &m);
+        uint32_t al = dkImageLayoutGetAlignment(&l), sz = (dkImageLayoutGetSize(&l) + al - 1) & ~(al - 1); cap_mem = mem(sz + al, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image); dkImageInitialize(&cap_img, &l, cap_mem, 0);
+        cap_buf = mem(4u * W * H, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached); }
+    DkImageView src, dst; dkImageViewDefaults(&src, &fb[slot]); dkImageViewDefaults(&dst, &cap_img); DkImageRect r = {0, 0, 0, W, H, 1};
+    dkCmdBufBarrier(C, DkBarrier_Full, 0); dkCmdBufBlitImage(C, &src, &r, &dst, &r, 0, 0);
+    dkCmdBufBarrier(C, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache); DkCopyBuf o = {dkMemBlockGetGpuAddr(cap_buf), 0, 0}; dkCmdBufCopyImageToBuffer(C, &dst, &r, &o, 0);
+    dkCmdBufBarrier(C, DkBarrier_Full, DkInvalidateFlags_L2Cache); cap_fr = cur; }
+const uint8_t *gfx_capture_wait(void) {   // the picture armed before the last gfx_present: RGBA, top row first
+    if (cap_fr < 0) return NULL; dkFenceWait(&fr[cap_fr].fence, -1); cap_fr = -1; void *p = dkMemBlockGetCpuAddr(cap_buf); armDCacheFlush(p, 4u * W * H); return p; }
+void gfx_capture_free(void) { if (cap_mem) { dkQueueWaitIdle(queue); dkMemBlockDestroy(cap_buf); dkMemBlockDestroy(cap_mem); cap_mem = cap_buf = NULL; } }
+void gfx_present(void) { bind(); if (cap_armed) { cap_armed = false; capture_cmds(); } submit(); dkQueuePresentImage(queue, chain, slot); slot = -1; static bool told; if (!told && dkQueueIsInErrorState(queue)) { told = true; deko_log(NULL, "queue", 99, "GPU fault: nothing is drawn from here on"); } cur = (cur + 1) % FRAMES; start(); gfx_clear(); }   // the page does not clear by itself, and a compressed target must be cleared before it is drawn on
 double gfx_block_mb(void) { double m = 0; for (int i = 0; i < block_n; i++) m += dkMemBlockGetSize(blocks[i].mem); return m / 1048576.; }
 void gfx_stats(char *b, int n) { snprintf(b, n, "draws %d verts %d uploads %d (%.1f MB) textures %d in %d blocks, stalls %d", st.draws, st.verts, st.uploads, st.bytes / 1048576., st.live, block_n, st.stalls); int live = st.live; memset(&st, 0, sizeof st); st.live = live; }
