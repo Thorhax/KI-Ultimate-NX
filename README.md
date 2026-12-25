@@ -42,6 +42,25 @@ generates `out/arc_ki1.c` / `out/arc_ki2.c` from your own data build, so the NRO
   a grain and reads candidates from a float copy), sounds have a lane of their own ahead of pictures on the decode
   workers (`?nofastsnd`), and the preload runs 24 loads at a time instead of 6 (`?snd6`). Loading fighter audio on the
   Switch: a mirror match 3.0 to 1.1 s, other fights 0.75 to 0.63 s
+- page layout (`js/page.js`, `paint.js`): a box laid out from inside another's layout keeps its last result when asked the same
+  again, unless it has percentage padding or margins, which follow its container (`?laynested0`), and a script asking for one
+  element's size, place or style lays out only that element and the fight's overlays, not the whole page (`?fulllayout`;
+  `?laycheck` compares both ways). The results screen while the scores count up, on the Switch: 10.2 to 8.3 ms a paint,
+  the slowest 52 to 41 ms
+- weather: the Museum rolls full smoke in one fight in five, with random numbers of its own (not the fight's seed, so a seeded
+  fight can come out smoky or clear). Each puff and ember went to the GPU on its own, 268 batches a frame; they now go in
+  one (gl.js `quadMix_`: in a batch that changed to laid-over blending, the added quads are marked in flash.b and
+  `sprite.frag` gives them alpha 0). The same quads in the same order give the same picture (`gfx_null.c` compared). Switch:
+  full smoke 44 to 57.5 fps, the Helipad's light smoke 2.6 to 1.0 ms a frame (`?smokeold`)
+- title: the disclaimer after Start (1536 x 1024 under the stage's contrast filter) was resized and toned in one ~90 ms
+  frame; an image's first large picture is now made on a decode worker (`nx.pictureAsync`) and drawn when it is back, 5
+  frames later on the Switch while it fades in (`?picnow`: in place)
+- loading: the packs' reads, measured on the card (`nx.workStats()`, "packs"): each read costs ~2.3 ms before its first byte
+  and the card serves one at a time, so the 256 KB blocks stay (`&pakblock=KB` tries others: smaller blocks read fewer bytes
+  but more often, and take longer). Reading through several files at once, or on a thread of its own, left a KI2 fight's
+  load as long as before (about 10.8 s from the VS screen): what it waits on is the main thread, not the card
+- PC checks: `nx.shot()` saves the next frame as `js<n>.ppm` in `KI_SHOT_DIR`; `nx.workStats()` gives each job kind's time and
+  the packs' reads
 - `pack.py`, `sky.py`, `bake.py` - build the game pack, KI2 skies and baked art
 - `rig/`, `sync.py`, `go.sh`, `quit.sh` - dev-console scripts (FTP login is read from a separate rig.env, never stored here)
 - `third/` - QuickJS-ng (MIT), stb_image / stb_truetype / stb_vorbis (public domain / MIT), dr_wav / dr_flac / dr_mp3 (public domain / MIT-0)
