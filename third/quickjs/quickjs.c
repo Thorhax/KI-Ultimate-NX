@@ -1680,6 +1680,7 @@ JSValue JS_DupValueRT(JSRuntime *rt, JSValueConst v)
     return js_dup(v);
 }
 
+static int nx_gc_n; static double nx_gc_ms, nx_gc_last;
 static void js_trigger_gc(JSRuntime *rt, size_t size)
 {
     bool force_gc;
@@ -1695,11 +1696,15 @@ static void js_trigger_gc(JSRuntime *rt, size_t size)
             printf("GC: size=%zd\n", rt->malloc_state.malloc_size);
         }
 #endif
+        { struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);   // (KI port) the automatic collections, timed: JS_NxGC
         JS_RunGC(rt);
+        clock_gettime(CLOCK_MONOTONIC, &t1); nx_gc_n++; nx_gc_last = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6; nx_gc_ms += nx_gc_last; }
         rt->malloc_gc_threshold = rt->malloc_state.malloc_size +
             (rt->malloc_state.malloc_size >> 1);
     }
 }
+// (KI port) automatic collections so far: count, total and last ms; the bytes allocated now and the next collection's mark
+void JS_NxGC(JSRuntime *rt, double *o) { o[0] = nx_gc_n; o[1] = nx_gc_ms; o[2] = nx_gc_last; o[3] = (double)rt->malloc_state.malloc_size; o[4] = (double)rt->malloc_gc_threshold; }
 
 static size_t js_malloc_usable_size_unknown(const void *ptr)
 {

@@ -138,5 +138,9 @@ JSValue js_arc_blocks(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
     int32_t game; JS_ToInt32(c, &game, v[0]); if (game != 1 && game != 2) return JS_UNDEFINED; ArcFn *T = table(game); int len = table_len[game];
     if (n > 1 && JS_ToBool(c, v[1])) { const int *l = game == 1 ? arc_ki1_ai : arc_ki2_ai; int k = game == 1 ? arc_ki1_ai_count : arc_ki2_ai_count; uint8_t *b = calloc(len, 1);
         for (int i = 1; i <= k; i++) { int x = l[i], j = x >> 2; if (j >= 0 && j < len) b[j] = (x & 3) == 1 && T[j] ? 1 : 2; } JSValue r = JS_NewArrayBufferCopy(c, b, len); free(b); return r; }
-    uint8_t *b = malloc(len); for (int i = 0; i < len; i++) b[i] = T[i] != NULL; JSValue r = JS_NewArrayBufferCopy(c, b, len); free(b); return r;
+    uint8_t *b = malloc(len); for (int i = 0; i < len; i++) b[i] = T[i] != NULL;
+    if (n > 2 && JS_IsObject(v[2])) { int64_t tl = -1; JS_GetLength(c, v[2], &tl); bool ok = tl == len;   // arcBlocks(game, false, T): null unless the
+        for (int i = 0; ok && i < len; i++) { JSValue e = JS_GetPropertyUint32(c, v[2], i); ok = JS_ToBool(c, e) == b[i]; JS_FreeValue(c, e); }   // script's blocks are these
+        if (!ok) { free(b); return JS_NULL; } }   // (arc.js matches: the same loop in the script took 35-65 ms on the Switch)
+    JSValue r = JS_NewArrayBufferCopy(c, b, len); free(b); return r;
 }

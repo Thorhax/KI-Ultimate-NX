@@ -115,7 +115,7 @@
   if (!/noportal/.test(nx.query)) {
     let kept = null, fileKey = null;
     const MAGIC = 0x3150494b, name = (game) => `native/portal${game}.gz`;
-    const keyOf = () => { if (fileKey) return fileKey; const t = nx.text(nx.read('js/ui/ultimate-ladder.js') || new ArrayBuffer(0)); let h = 0x811c9dc5; for (let i = 0; i < t.length; i++) h = Math.imul(h ^ t.charCodeAt(i), 16777619); return fileKey = h >>> 0; };
+    const keyOf = () => fileKey ??= parseInt(nx.hash(nx.read('js/ui/ultimate-ladder.js') || new ArrayBuffer(0)).slice(-8), 16) >>> 0;   // in C: the script's own hash loop took 76 ms of the ladder's opening on the Switch
     const drop = () => { if (kept?.art) { const a = kept.art; for (const t of [a.spiral, a.glow, a.shade, ...a.cracks]) kept.gl.free(t); } kept = null; };
     // the file: magic, key, piece count, then width and height of each piece (u32), then the pieces' RGBA in order
     const pack = (pieces) => { let n = 12 + pieces.length * 8; for (const p of pieces) n += p.px.length; const b = new Uint8Array(n), u = new DataView(b.buffer); u.setUint32(0, MAGIC, true); u.setUint32(4, keyOf(), true); u.setUint32(8, pieces.length, true);
@@ -245,6 +245,10 @@
   (PATCH['js/ui/community.js'] ||= []).push([' function download(filename, blob) {', ' function download(filename, blob) { if (globalThis.nxDownload_) return nxDownload_(filename, blob);']);
   // the main menu's "Join the community." web link: a mouse-only link to a site the Switch cannot open
   (PATCH['js/ui/mainmenu.js'] ||= []).push(["community.hidden=!this.root.querySelector(", "community.hidden=!!globalThis.nx||!this.root.querySelector("]);
+  // the main menu's KICabinetScene.preload 1.2 s in (three.js and the two cabinet models for the Arcade Ladders closet): 100 ms in
+  // one frame on the Switch for three.js's module and a 51 ms frame for the models; the closet's own opening loads them (it takes
+  // ~2 s for its shaders anyway). ?cabpreload: as the game
+  if (!/[?&]cabpreload/.test(nx.query)) (PATCH['js/ui/mainmenu.js'] ||= []).push(['setTimeout(()=>globalThis.KICabinetScene?.preload(),1200);', '']);
   globalThis.nxU8_ = (d) => { const b = new Uint8Array(d.buffer, d.byteOffset, d.byteLength); Object.defineProperty(d, 'u8_', { value: b }); return b; };
   // the rollback's world hash (twice a match frame: the confirmed world and the predicted one): its byte loops in C
   (PATCH['js/netplay/rollback.js'] ||= []).push(['    function add(text) {', '    function add(text) { if (globalThis.nx) { hash = nx.fnv16(text, hash); return; }'],
@@ -413,7 +417,9 @@ if (/debug|loadlog/.test(nx.query)) { let t0 = 0, last = '', lt = 0, worst = 0, 
       for (const frames of Object.values(await json('assets/native-hit-effects/ki' + game + '/meta.json'))) for (const g of frames) if (g.asset) list.push(g.asset); }
     for (const frames of Object.values(await json('arcade/art/native-additive/ki2/particles/meta.json'))) for (const g of frames) if (g.asset) list.push(g.asset);
     return list; }
-  const warmFx = async (app) => { try { const t = nx.now(), list = await fxAssets(); const lease = await app.tex.preload(list, { concurrency: 2, upload: false }); if (fightSeen) lease.release(); else fxLease = lease; nx.print('warm-up: ' + list.length + ' fight effect pictures in ' + ((nx.now() - t) / 1000).toFixed(1) + ' s'); } catch (e) { nx.print('warm-up: fight effects failed: ' + e.message); } if (ann) await warmAnn(app); };
+  // in parts of 250: one preload of all 1992 took 81 ms of one frame on the Switch before its first picture
+  const warmFx = async (app) => { try { const t = nx.now(), list = await fxAssets(), parts = []; for (let i = 0; i < list.length && !fightSeen; i += 250) parts.push(await app.tex.preload(list.slice(i, i + 250), { concurrency: 2, upload: false }));
+    const lease = { release: () => { for (const l of parts.splice(0)) l.release(); } }; if (fightSeen) lease.release(); else fxLease = lease; nx.print('warm-up: ' + list.length + ' fight effect pictures in ' + ((nx.now() - t) / 1000).toFixed(1) + ' s'); } catch (e) { nx.print('warm-up: fight effects failed: ' + e.message); } if (ann) await warmAnn(app); };
   // a fight's own preload (it uploads) has them now: let go, as fighter-warm.js's releaseAll (menus' own preloads keep them)
   const P = KITextures.prototype, pre = P.preload; P.preload = async function (assets, opt = {}) { const fight = typeof KINativeTest !== 'undefined' && globalThis.__app?.screen instanceof KINativeTest, r = await pre.call(this, assets, opt); if (fight && opt.upload !== false) { fightSeen = true; fxLease?.release(); fxLease = null; } return r; };
   setInterval(() => { const app = globalThis.__app, sc = app?.screen; if (!app?.tex) return;
