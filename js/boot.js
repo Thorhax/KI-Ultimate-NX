@@ -183,6 +183,11 @@
   // port keeps its own, kiu.videoEffect.nx
   (PATCH['js/main.js'] ||= []).push(["try{localStorage.setItem('kiu.videoEffect',value);}catch{}", "try{localStorage.setItem('kiu.videoEffect.nx',value);}catch{}"],
     ["let videoEffect='scanlines';try{videoEffect=localStorage.getItem('kiu.videoEffect')||'scanlines';}catch{}", "let videoEffect='off';try{videoEffect=localStorage.getItem('kiu.videoEffect.nx')||'off';}catch{}"]);
+  // the HUD's pips and skulls (hud.js draws them): the game rebuilds the meter row's HTML whenever its key changes - every 4 frames
+  // for Spinal (the skulls' animation frame is in the key, and for KI2 the row holds the vector super meter too) - and hud.js read
+  // the pips back with querySelectorAll, which parses that HTML: 4 ms a frame on the Switch in a Spinal fight (44 -> 54 fps).
+  // The game hands hud.js what it built them from instead; the HTML is still set, and never parsed in a fight. ?pipsdom: as before
+  if (!/pipsdom/.test(nx.query)) (PATCH['js/game/native-test.js'] ||= []).push(["const key=game+':'+(pips?pips.count+'/'+pips.max:'')+':'", "p.pipsNx_=pips?{count:pips.count,max:pips.max,spinal,skullURL}:null;const key=game+':'+(pips?pips.count+'/'+pips.max:'')+':'"]);
   // a widescreen fight (Options > Display > Widescreen): the desert's heat (the haze, its warm veil and the rising bands) covered only
   // the 4:3 middle of the 16:9 stage, leaving a seam at each 4:3 edge. Here it spans the whole stage, as the stage picture does. ?heat43: as the game draws it
   if (!/heat43/.test(nx.query)) (PATCH['js/game/native-test.js'] ||= []).push(["if(type==='heat'){", "if(type==='heat'){if(this.stage?.hasSides?.()&&v[2]<1920)v=[0,v[1],1920,v[3]];"]);

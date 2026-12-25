@@ -26,6 +26,9 @@ generates `out/arc_ki1.c` / `out/arc_ki2.c` from your own data build, so the NRO
 - display: Options > Display > Overlays (scanlines / CRT) is drawn over everything, fights included, but is off unless
   chosen (`kiu.videoEffect.nx`: the Switch's LCD and HD screens want the clear picture). The desert's heat spans the whole
   widescreen picture and its rising bands have soft edges; `?novfx`, `?heat43`, `?hardbands` give the game's own drawing
+- fight HUD (`js/hud.js`): the shadow pips and Spinal's skulls come from the values the game builds their HTML from, so
+  that HTML is never parsed in a fight (Spinal's skulls changed it every 4 frames: 42-44 fps on the Switch, now 54-58);
+  `?pipsdom` reads them back from the page as before
 - `pack.py`, `sky.py`, `bake.py` - build the game pack, KI2 skies and baked art
 - `rig/`, `sync.py`, `go.sh`, `quit.sh` - dev-console scripts (FTP login is read from a separate rig.env, never stored here)
 - `third/` - QuickJS-ng (MIT), stb_image / stb_truetype / stb_vorbis (public domain / MIT), dr_wav / dr_flac / dr_mp3 (public domain / MIT-0)
