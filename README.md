@@ -13,7 +13,10 @@ generates `out/arc_ki1.c` / `out/arc_ki2.c` from your own data build, so the NRO
 - `gfx_deko.c` / `gfx_null.c` - deko3d renderer / headless PC renderer for tests
 - `gles.c`, `js/webgl.js` - WebGL 1 / 2 for the game's 3D scenes (three.js: the Arcade Ladders closet, the Records
   showroom, the VS logo, the Stage Editor preview): one surfaceless OpenGL ES 3 context per canvas on Mesa, read back into
-  the page. Fights keep their 2D stage pictures (`?stage3d`: the 3D stages too; `?nowebgl`: no WebGL at all)
+  the page. Fights keep their 2D stage pictures (`?stage3d`: the 3D stages too; `?nowebgl`: no WebGL at all). Mesa
+  holds a context's commands until a flush, so a flush goes every 16 draws (`&glflush=K`, 0: none) and the GPU works
+  while three.js issues the rest: the Arcade Ladders closet on the Switch 13.5 to 15.6 fps (its picture's read waited
+  16-18 ms for the GPU, now ~8). Its opening (~3.6 s in two frames) is mostly Mesa compiling ~20 programs in place
 - `stage.h`, `paint.h`, `arc.c`, `arc.h`, `mips.c` - C speed-ups (stages, page painter, arcade CPU)
 - `arcgen.js` - turns the game's generated arcade program into C
 - `js/` - boot patches, browser stand-in, touch screen as the mouse (`touch.js`), check modes (`?stagecheck`, `?laycheck`

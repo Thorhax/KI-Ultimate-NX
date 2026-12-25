@@ -150,11 +150,17 @@ GB(enable) { glEnable(u(0)); V; }
 GB(isEnabled) { return JS_NewBool(c, glIsEnabled(u(0))); }
 GB(disableVertexAttribArray) { glDisableVertexAttribArray(u(0)); V; }
 GB(enableVertexAttribArray) { glEnableVertexAttribArray(u(0)); V; }
-GB(drawArrays) { glDrawArrays(u(0), i_(1), i_(2)); V; }
-GB(drawArraysInstanced) { glDrawArraysInstanced(u(0), i_(1), i_(2), i_(3)); V; }
-GB(drawElements) { glDrawElements(u(0), i_(1), u(2), (const void *)(intptr_t)D_(c, v[3])); V; }
-GB(drawElementsInstanced) { glDrawElementsInstanced(u(0), i_(1), u(2), (const void *)(intptr_t)D_(c, v[3]), i_(4)); V; }
-GB(drawRangeElements) { glDrawRangeElements(u(0), u(1), u(2), i_(3), u(4), (const void *)(intptr_t)D_(c, v[5])); V; }
+// Mesa holds a context's commands until a flush (the canvas's picture is taken at the page's paint, its read at the next
+// frame's start): three.js issuing the Arcade Ladders closet's ~150 draws took ~32 ms of script on the Switch with the GPU
+// idle, then the read waited 8-17 ms for it. A flush every K draws (&glflush=K, default 16; 0: none) starts the GPU on
+// the first ones while the script issues the rest
+static int flush_k = -1, flush_n;
+static void drawn(void) { if (flush_k < 0) { const char *q = strstr(gles_query_, "glflush="); flush_k = q ? atoi(q + 8) : 16; } if (flush_k > 0 && ++flush_n >= flush_k) { flush_n = 0; glFlush(); } }
+GB(drawArrays) { glDrawArrays(u(0), i_(1), i_(2)); drawn(); V; }
+GB(drawArraysInstanced) { glDrawArraysInstanced(u(0), i_(1), i_(2), i_(3)); drawn(); V; }
+GB(drawElements) { glDrawElements(u(0), i_(1), u(2), (const void *)(intptr_t)D_(c, v[3])); drawn(); V; }
+GB(drawElementsInstanced) { glDrawElementsInstanced(u(0), i_(1), u(2), (const void *)(intptr_t)D_(c, v[3]), i_(4)); drawn(); V; }
+GB(drawRangeElements) { glDrawRangeElements(u(0), u(1), u(2), i_(3), u(4), (const void *)(intptr_t)D_(c, v[5])); drawn(); V; }
 GB(drawBuffers) { size_t l; const GLenum *p = P(c, v[0], &l); glDrawBuffers(l / 4, p); V; }
 GB(finish) { glFinish(); V; }
 GB(flush) { glFlush(); V; }
