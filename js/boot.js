@@ -245,6 +245,15 @@
   (PATCH['js/ui/community.js'] ||= []).push([' function download(filename, blob) {', ' function download(filename, blob) { if (globalThis.nxDownload_) return nxDownload_(filename, blob);']);
   // the main menu's "Join the community." web link: a mouse-only link to a site the Switch cannot open
   (PATCH['js/ui/mainmenu.js'] ||= []).push(["community.hidden=!this.root.querySelector(", "community.hidden=!!globalThis.nx||!this.root.querySelector("]);
+  // the animation catalog (animation-catalog.js: every frame of a fighter's art as an object, ~7000 a fighter) kept every fighter
+  // a session met: the collector's walk at each VS screen grew ~5 ms a new opponent on the Switch (105 -> 156 ms in 8 fights).
+  // The last 4 kept (both fighters and the next opponent's warm-up); one asked for again is made again. ?catalogall: all kept
+  if (!/[?&]catalogall/.test(nx.query)) (PATCH['js/ui/animation-catalog.js'] ||= []).push(
+    ["const id=ch.game+':'+ch.type+':'+color;if(cache.has(id))return cache.get(id);", "const id=ch.game+':'+ch.type+':'+color;if(cache.has(id)){const t=cache.get(id);cache.delete(id);cache.set(id,t);return t;}"],
+    ['})();cache.set(id,task);', '})();cache.set(id,task);while(cache.size>4)cache.delete(cache.keys().next().value);']);
+  // the same for each fighter's streamed art (native-test.js streamedArt: the finisher, Ultra and pose frames' records)
+  if (!/[?&]catalogall/.test(nx.query)) (PATCH['js/game/native-test.js'] ||= []).push(["function streamedArt(game,type,original){const key=game+':'+type+':'+(original?1:0);if(!streamedCache.has(key))streamedCache.set(key,loadStreamedArt(game,type,original).catch(e=>{streamedCache.delete(key);throw e;}));return streamedCache.get(key);}",
+    "function streamedArt(game,type,original){const key=game+':'+type+':'+(original?1:0);let p=streamedCache.get(key);if(p){streamedCache.delete(key);streamedCache.set(key,p);return p;}p=loadStreamedArt(game,type,original).catch(e=>{if(streamedCache.get(key)===p)streamedCache.delete(key);throw e;});streamedCache.set(key,p);while(streamedCache.size>4)streamedCache.delete(streamedCache.keys().next().value);return p;}"]);
   // the main menu's KICabinetScene.preload 1.2 s in (three.js and the two cabinet models for the Arcade Ladders closet): 100 ms in
   // one frame on the Switch for three.js's module and a 51 ms frame for the models; the closet's own opening loads them (it takes
   // ~2 s for its shaders anyway). ?cabpreload: as the game

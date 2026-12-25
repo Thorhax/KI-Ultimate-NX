@@ -65535,6 +65535,14 @@ JSValue JS_DebugCounts(JSContext *ctx) {
     for (int r = 0; r < 25; r++) { int best = -1; for (int i = 0; i < nf; i++) if (fn[i] && (best < 0 || fn[i] > fn[best])) best = i; if (best < 0) break;
         o += snprintf(out + o, sizeof out - o, "\n  %d %s (%s:%d)", fn[best], JS_AtomGetStr(ctx, b1, sizeof b1, fb[best]->func_name), JS_AtomGetStr(ctx, b2, sizeof b2, fb[best]->filename), fb[best]->line_num); fn[best] = 0; }
     return JS_NewString(ctx, out); }
+/* (KI port, diagnostics only) JS_DebugFind: the nth (from the newest) plain object whose own property names are exactly "a,b,c," */
+JSValue JS_DebugFind(JSContext *ctx, const char *names, int nth) {
+    JSRuntime *rt = ctx->rt; struct list_head *el; char b1[64], sig[600];
+    list_for_each_prev(el, &rt->gc_obj_list) { JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link); if (JS_GC_TYPE(gp) != JS_GC_OBJ_TYPE_JS_OBJECT) continue; JSObject *p = (JSObject *)gp;
+        if (p->class_id != JS_CLASS_OBJECT) continue; JSShape *sh = p->shape; JSShapeProperty *pr = get_shape_prop(sh); int o = 0; sig[0] = 0;
+        for (int k = 0; k < sh->prop_count && o < (int)sizeof sig - 70; k++) if (pr[k].atom != JS_ATOM_NULL) o += snprintf(sig + o, sizeof sig - o, "%s,", JS_AtomGetStr(ctx, b1, sizeof b1, pr[k].atom));
+        if (strcmp(sig, names) == 0 && nth-- <= 0) return js_dup(JS_MKPTR(JS_TAG_OBJECT, p)); }
+    return JS_UNDEFINED; }
 JSValue JS_DebugPath(JSContext *ctx, JSValueConst v, int max) {
     JSRuntime *rt = ctx->rt; if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT) return JS_NewString(ctx, "not an object");
     JSGCObjectHeader *cur = (JSGCObjectHeader *)JS_VALUE_GET_OBJ(v); static JSGCObjectHeader *seen[512]; int ns = 0; static char out[24000]; int o = 0; char d[300];

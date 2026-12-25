@@ -872,6 +872,8 @@ GLF(js_hash) { uint64_t h = 0x9E3779B97F4A7C15ull; for (int k = 0; k < n; k++) {
 #ifdef QJS_REFERRERS
 JSValue JS_DebugPath(JSContext *ctx, JSValueConst v, int max);
 GLF(js_debug_path) { return JS_DebugPath(c, v[0], 40); }
+JSValue JS_DebugFind(JSContext *ctx, const char *names, int nth);
+GLF(js_debug_find) { const char *s = JS_ToCString(c, v[0]); int32_t k = 0; if (n > 1) JS_ToInt32(c, &k, v[1]); JSValue r = s ? JS_DebugFind(c, s, k) : JS_UNDEFINED; JS_FreeCString(c, s); return r; }
 JSValue JS_DebugCounts(JSContext *ctx);
 GLF(js_debug_counts) { return JS_DebugCounts(c); }
 #endif
@@ -954,7 +956,7 @@ static void qbc_put(uint64_t name, uint64_t src, const uint8_t *d, size_t len) {
     qbc_ix[qbc_n++] = (struct QbcRec){name, src, qbc_end + (long)sizeof r, (uint32_t)len, true}; qbc_end += sizeof r + len; }
 // after start-up: records nobody used this run that a newer record of the same script replaces are dropped (the file is
 // copied without them) once they are over a quarter of it; then qbc.idx is written for the next start
-static void qbc_tidy(void) {
+static void qbc_tidy(bool copy) {   // copy: at exit (the copy took 3.6 s on the Switch, 4 s into a start, after an update changed many scripts)
     qbc_wait(2); free(qpre_mem); qpre_mem = NULL; qpre_len = 0; free(qpre_in); qpre_in = NULL;
 #ifdef __SWITCH__
     if (qpre_on) { threadWaitForExit(&qpre_th); threadClose(&qpre_th); qpre_on = false; }
@@ -962,7 +964,7 @@ static void qbc_tidy(void) {
     if (!qbc_f) return; char p[300], np[300], ip[300]; full(p, sizeof p, "native/qbc.bin"); full(np, sizeof np, "native/qbc.new"); full(ip, sizeof ip, "native/qbc.idx");
     long stale = 0; bool *drop = calloc(qbc_n + 1, 1); for (int i = 0; i < qbc_n; i++) if (!qbc_ix[i].used) for (int j = i + 1; j < qbc_n; j++) if (qbc_ix[j].name == qbc_ix[i].name) { drop[i] = true; stale += qbc_ix[i].len + 24; break; }
     double t = now_ms(); bool copied = false;
-    if (stale > qbc_end / 4 && stale > (1 << 20)) { FILE *o = fopen(np, "wb"); uint32_t h[2] = {0x4251494b, qbc_version()}; bool ok = o && fwrite(h, 4, 2, o) == 2; long at = 8; int k = 0; uint8_t *buf = NULL; size_t cap = 0; struct QbcRec *nl = malloc((qbc_n + 1) * sizeof *nl);
+    if (copy && stale > qbc_end / 4 && stale > (1 << 20)) { FILE *o = fopen(np, "wb"); uint32_t h[2] = {0x4251494b, qbc_version()}; bool ok = o && fwrite(h, 4, 2, o) == 2; long at = 8; int k = 0; uint8_t *buf = NULL; size_t cap = 0; struct QbcRec *nl = malloc((qbc_n + 1) * sizeof *nl);
         for (int i = 0; ok && i < qbc_n; i++) { if (drop[i]) continue; struct QbcRec e = qbc_ix[i]; if (e.len > cap) buf = realloc(buf, cap = e.len); struct { uint64_t name, src; uint32_t len, magic; } r = {e.name, e.src, e.len, 0x51425243};
             fseek(qbc_f, e.off, SEEK_SET); ok = fread(buf, 1, e.len, qbc_f) == e.len && fwrite(&r, sizeof r, 1, o) == 1 && fwrite(buf, 1, e.len, o) == e.len; e.off = at + (long)sizeof r; at += sizeof r + e.len; nl[k++] = e; }
         free(buf); if (o) fclose(o);
@@ -973,7 +975,7 @@ static void qbc_tidy(void) {
     bool moved = false; for (int i = 0; qbc_was && i < qbc_n && !moved; i++) moved = qbc_ix[i].off < qbc_indexed && qbc_ix[i].used != qbc_was[i];   // which a start uses: kept for the read-ahead
     if ((qbc_end != qbc_indexed || moved) && qbc_n) { FILE *x = fopen(ip, "wb"); struct { uint32_t magic, ver; int64_t end; uint32_t n, pad; } ih = {0x5844494b, qbc_version(), qbc_end, (uint32_t)qbc_n, 0};
         if (x) { bool ok = fwrite(&ih, sizeof ih, 1, x) == 1 && fwrite(qbc_ix, sizeof *qbc_ix, qbc_n, x) == (size_t)qbc_n; fclose(x); if (!ok) remove(ip); else qbc_indexed = qbc_end; } }
-    say("qbc: %d records, %.1f MB%s, %.0f ms", qbc_n, qbc_end / 1e6, copied ? " (stale ones dropped)" : "", now_ms() - t); }
+    say("qbc: %d records, %.1f MB%s, %.0f ms", qbc_n, qbc_end / 1e6, copied ? " (stale ones dropped)" : stale > qbc_end / 4 && stale > (1 << 20) ? " (stale ones dropped at exit)" : "", now_ms() - t); }
 // key: what the source is (0: its hash; a pack file: the pack and where in it, so a start need not read it). src NULL:
 // only the cache is looked at, and JS_UNINITIALIZED comes back when the source is needed
 static double st_io, st_de, st_hash, st_comp; static int st_n; static size_t st_bytes;   // ?startlog: where the scripts' start goes
@@ -1022,7 +1024,7 @@ GLF(js_run) {
     compiling += t1 - t0; hits += hit; runs++; const char *rt = strstr(query, "runtimes");   // ?runtimes[=ms]: the scripts that took longer than that
     if (rt && t2 - tr >= (rt[8] == '=' ? atof(rt + 9) : 0)) say("RUNT %s %zu file %.1f %s %.1f run %.1f (all: %d of %d from qbc.bin, %.0f ms compiling)", s, len, t0 - tr, hit ? "read" : "compile", t1 - t0, t2 - t1, hits, runs, compiling);
     free(b); if (JS_IsException(r)) report(c, s); JS_FreeCString(c, s); JS_FreeValue(c, r); return JS_NewBool(c, true); }
-GLF(js_qbc_tidy) { qbc_tidy(); return JS_UNDEFINED; }
+GLF(js_qbc_tidy) { qbc_tidy(false); return JS_UNDEFINED; }
 GLF(js_source_hash) {   // sourceHash(name): the hash of the text a script ran from (its latest run), or null
     const char *s = JS_ToCString(c, v[0]); if (!s) return JS_EXCEPTION; uint64_t nh = fnv64(s, strlen(s), 0xcbf29ce484222325ull); JS_FreeCString(c, s);
     for (int i = srcs_n - 1; i >= 0; i--) if (srcs_[i].name == nh) { char hx[20]; snprintf(hx, sizeof hx, "%016llx", (unsigned long long)srcs_[i].src); return JS_NewString(c, hx); } return JS_NULL; }
@@ -1064,7 +1066,7 @@ static void game(void *arg) {
     static const JSCFunctionListEntry fns[] = {E("read", js_read, 1), E("size", js_size, 1), E("wsOpen", js_ws_open, 2), E("wsSend", js_ws_send, 2), E("wsClose", js_ws_close, 3), E("http", js_http, 5), E("netCancel", js_net_cancel, 1), E("netPoll", js_net_poll, 1), E("random", js_random, 1), E("keyboard", js_keyboard, 3), E("fnv16", js_fnv16, 2), E("fnvBytes", js_fnv_bytes, 2), E("sha256", js_sha256, 1), E("ecGenerate", js_ec_generate, 0), E("ecSign", js_ec_sign, 2), E("ecVerify", js_ec_verify, 3), E("ecPublic", js_ec_public, 1), E("write", js_write, 2), E("list", js_list, 1), E("remove", js_remove, 1), E("text", js_text, 1), E("bytes", js_bytes, 1), E("gunzip", js_gunzip, 1), E("inflate", js_inflate, 4), E("bitmap", js_bitmap, 4), E("decode", js_decode, 2),
         E("decoded", js_decoded, 1), E("artFrame", js_art_frame, 4), E("glesTest", js_gles_test, 0), E("pad", js_pad, 0), E("touch", js_touch, 0), E("now", js_now, 0), E("print", js_print, 1), E("quit", js_quit, 0), E("run", js_run, 2), E("sourceHash", js_source_hash, 1), E("strokePrefix", js_stroke_prefix, 8), E("qbcTidy", js_qbc_tidy, 0), E("stats", js_stats, 0), E("mem", js_mem, 0), E("memParts", js_mem_parts, 0)
 #ifdef QJS_REFERRERS
-        , E("debugPath", js_debug_path, 1), E("debugCounts", js_debug_counts, 0)
+        , E("debugPath", js_debug_path, 1), E("debugCounts", js_debug_counts, 0), E("debugFind", js_debug_find, 2)
 #endif
         
 #ifdef MEMTRACE
@@ -1124,7 +1126,7 @@ static void game(void *arg) {
         { static double ft = -1, last; if (ft < 0) { const char *q = strstr(query, "&ftime="); ft = q ? atof(q + 7) : 0; }   // &ftime=N: frames over N ms, in parts
           double e = now_ms(); if (ft > 0 && last > 0 && e - last > ft) say("ftime %d: %.0f ms = before %.0f, script %.0f (gpu waits %.0f), loading window %.0f (longest timers %.0f, pictures %.0f) + asleep %.0f, present %.0f", count, e - last, t - last, d + gfx_waited, gfx_waited, lw_js - lj0, lw_tmax, lw_pmax, lw_sleep - ls0, e - tp);
           last = e; }
-        count++; prof_frame++; if (count == 1 && t_main > 0) { say("start: first picture %.0f ms", now_ms() - t_main); t_main = -1; pak1_start(); } { static int frames_shown; if (++frames_shown == 240) qbc_tidy(); } { double q = now_ms(); if (q - shown > 25) late++; shown = q; }   // qbc_tidy: once, 4 s in
+        count++; prof_frame++; if (count == 1 && t_main > 0) { say("start: first picture %.0f ms", now_ms() - t_main); t_main = -1; pak1_start(); } { static int frames_shown; if (++frames_shown == 240) qbc_tidy(false); } { double q = now_ms(); if (q - shown > 25) late++; shown = q; }   // qbc_tidy: once, 4 s in
         static double every; if (!every) { const char *q = strstr(query, "&statms="); every = q ? atof(q + 8) : 5000; if (every < 100) every = 5000; }   // the stats line: every 5 s, or &statms=N
         if (now_ms() - t0 >= every) { char b[300]; gfx_stats(b, sizeof b); JSMemoryUsage m = {0}; static int lines; if (lines++ % 12 == 0) JS_ComputeMemoryUsage(rt, &m);   // walks every object: now and then
             say("[%6.1f] %.1f fps, script %.2f ms (max %.1f, %d over 16.6), %d late, js %.0f MB, bitmaps %.0f MB, %s", now_ms() / 1000, count * 1000 / (now_ms() - t0), busy / count, slow, over, late, m.memory_used_size / 1048576., bitmap_bytes / 1048576., b);
@@ -1134,7 +1136,7 @@ static void game(void *arg) {
 #ifdef __SWITCH__
     input_run = false; if (in_ok) { threadWaitForExit(&in_th); threadClose(&in_th); }
 #endif
-    say("leaving"); quit = true; if (prof) fclose(prof);
+    say("leaving"); quit = true; if (prof) fclose(prof); qbc_tidy(true);
 }
 #ifdef __SWITCH__
 // hbmenu starts every program in one and the same process: memory that an earlier one marked uncached (for its GPU) and did

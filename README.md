@@ -11,9 +11,13 @@ generates `out/arc_ki1.c` / `out/arc_ki2.c` from your own data build, so the NRO
 - `host.c` - QuickJS host, packs, compiled-script cache (`native/qbc.bin`), timing, input, sound glue
 - `crypto.c` - SHA-256 and P-256 signing for the game's `crypto.subtle` (leaderboard and rift result signatures): mbedTLS on the Switch, OpenSSL on the PC
 - `gfx_deko.c` / `gfx_null.c` - deko3d renderer / headless PC renderer for tests
+- `gles.c`, `js/webgl.js` - WebGL 1 / 2 for the game's 3D scenes (three.js: the Arcade Ladders closet, the Records
+  showroom, the VS logo, the Stage Editor preview): one surfaceless OpenGL ES 3 context per canvas on Mesa, read back into
+  the page. Fights keep their 2D stage pictures (`?stage3d`: the 3D stages too; `?nowebgl`: no WebGL at all)
 - `stage.h`, `paint.h`, `arc.c`, `arc.h`, `mips.c` - C speed-ups (stages, page painter, arcade CPU)
 - `arcgen.js` - turns the game's generated arcade program into C
-- `js/` - boot patches, browser stand-in, touch screen as the mouse (`touch.js`), check modes (`?stagecheck`, `?laycheck`, `?arccheck`, `?dscheck`)
+- `js/` - boot patches, browser stand-in, touch screen as the mouse (`touch.js`), check modes (`?stagecheck`, `?laycheck`
+  (`&stylecold`: styles worked out from nothing too), `?arccheck`, `?dscheck`, `?shadercheck`); `&ftime=N` logs frames over N ms in parts
 - `pack.py`, `sky.py`, `bake.py` - build the game pack, KI2 skies and baked art
 - `rig/`, `sync.py`, `go.sh`, `quit.sh` - dev-console scripts (FTP login is read from a separate rig.env, never stored here)
 - `third/` - QuickJS-ng (MIT), stb_image / stb_truetype / stb_vorbis (public domain / MIT), dr_wav / dr_flac / dr_mp3 (public domain / MIT-0)
@@ -28,5 +32,10 @@ generates `out/arc_ki1.c` / `out/arc_ki2.c` from your own data build, so the NRO
 rift results are sent. Public builds have normal progression.
 
 ## Third-party code linked
-QuickJS-ng (MIT), stb (public domain / MIT), dr_libs (public domain / MIT-0); in the Switch build also libnx (ISC),
-deko3d (zlib), mbedTLS (Apache-2.0) and zlib (zlib); in the PC test build OpenSSL (Apache-2.0).
+QuickJS-ng (MIT), stb (public domain / MIT), dr_libs (public domain / MIT-0), libwebp (BSD-3-Clause), libopus
+(BSD-3-Clause); in the Switch build also libnx (ISC), deko3d (zlib), Mesa (MIT; EGL / OpenGL ES with its nouveau
+driver and libdrm_nouveau), mbedTLS (Apache-2.0) and zlib (zlib); in the PC test build OpenSSL (Apache-2.0) and the
+system's EGL / OpenGL ES.
+
+Sound files the port reads: WAV, Ogg Vorbis, Ogg Opus, WebM Opus, FLAC and MP3. Not read: AAC (.m4a) and video
+(the game's two video stages are not in its data; a video stage made in the Stage Editor does not load).

@@ -44,7 +44,53 @@ static bool decoded(Sound *s, int16_t *o, uint64_t frames, unsigned ch, unsigned
     if (ch > 2) { for (uint64_t i = 0; i < frames; i++) { int l = 0, r = 0; for (unsigned c = 0; c < ch; c++) { if (c & 1) r += o[i * ch + c]; else l += o[i * ch + c]; }
             unsigned h = (ch + 1) / 2; l /= (int)h; r /= (int)(ch / 2); o[2 * i] = (int16_t)l; o[2 * i + 1] = (int16_t)r; } ch = 2; }
     s->pcm = o; s->len = (int)frames; s->ch = (int)ch; s->rate = (int)rate; return true; }
+// Opus (libopus, BSD): in Ogg (.ogg / .opus) or in WebM / Matroska (.webm), mono or stereo (channel mapping 0), at 48 kHz: the
+// game's custom sounds, narration and voice banks take the player's own files in these. Packets found by hand: Ogg pages and
+// their lacing; WebM's EBML down to the audio track's SimpleBlocks / Blocks (no lacing, or Xiph, fixed or EBML lacing)
+typedef struct OpusDecoder OpusDecoder;
+OpusDecoder *opus_decoder_create(int32_t fs, int channels, int *error); int opus_decode(OpusDecoder *st, const unsigned char *data, int32_t len, int16_t *pcm, int frame_size, int decode_fec); void opus_decoder_destroy(OpusDecoder *st);
+typedef struct { OpusDecoder *d; int ch, skip; int16_t *o; size_t n, cap; } OpusOut;
+static bool opus_head(OpusOut *u, const uint8_t *p, size_t n) { if (n < 19 || memcmp(p, "OpusHead", 8) || p[18] != 0 || p[9] < 1 || p[9] > 2) return false; u->ch = p[9]; u->skip = p[10] | p[11] << 8; int e = 0; u->d = opus_decoder_create(48000, u->ch, &e); return u->d && !e; }
+static void opus_packet(OpusOut *u, const uint8_t *p, size_t n) { if (!u->d || !n) return; if (u->n + 5760 > u->cap) { u->cap = (u->n + 5760) * 2; u->o = realloc(u->o, u->cap * u->ch * sizeof *u->o); }
+    int k = opus_decode(u->d, p, (int32_t)n, u->o + u->n * u->ch, 5760, 0); if (k > 0) u->n += (size_t)k; }
+static bool opus_done(Sound *s, OpusOut *u) { if (u->d) opus_decoder_destroy(u->d); size_t skip = (size_t)u->skip < u->n ? (size_t)u->skip : u->n;
+    if (u->n <= skip) { free(u->o); return false; } memmove(u->o, u->o + skip * u->ch, (u->n - skip) * u->ch * sizeof *u->o); s->pcm = u->o; s->len = (int)(u->n - skip); s->ch = u->ch; s->rate = 48000; return true; }
+static bool decode_ogg_opus(Sound *s, const uint8_t *b, size_t n) {
+    OpusOut u = {0}; uint8_t *pk = NULL; size_t pn = 0, pcap = 0; int count = 0; uint32_t serial = 0; bool have = false; uint64_t last_gp = 0;
+    for (size_t at = 0; at + 27 <= n && !memcmp(b + at, "OggS", 4);) { int segs = b[at + 26]; if (at + 27 + segs > n) break; const uint8_t *lace = b + at + 27; size_t body = at + 27 + segs, len = 0; for (int i = 0; i < segs; i++) len += lace[i]; if (body + len > n) break;
+        uint32_t sn = b[at + 14] | b[at + 15] << 8 | b[at + 16] << 16 | (uint32_t)b[at + 17] << 24; if (!have) { serial = sn; have = true; }
+        if (sn == serial) { uint64_t gp = 0; for (int i = 7; i >= 0; i--) gp = gp << 8 | b[at + 6 + i]; if (gp != UINT64_MAX) last_gp = gp; size_t q = body; for (int i = 0; i < segs; i++) { if (pn + lace[i] > pcap) pk = realloc(pk, pcap = (pn + lace[i]) * 2 + 256); memcpy(pk + pn, b + q, lace[i]); pn += lace[i]; q += lace[i];
+                if (lace[i] < 255) { if (count == 0) { if (!opus_head(&u, pk, pn)) { free(pk); return false; } } else if (count > 1) opus_packet(&u, pk, pn); count++; pn = 0; } } }
+        at = body + len; }
+    free(pk); if (last_gp && last_gp < u.n) u.n = (size_t)last_gp;   // the last page's granule position: where the sound ends (the encoder's padding after it)
+    return opus_done(s, &u); }
+static uint64_t ebml_num(const uint8_t *p, size_t n, size_t *at, bool id) { if (*at >= n) return UINT64_MAX; int len = 1; uint8_t m = 0x80; while (len <= 8 && !(p[*at] & m)) { m >>= 1; len++; } if (len > 8 || *at + len > n) return UINT64_MAX;
+    uint64_t v = id ? p[*at] : p[*at] & (m - 1); bool all = (p[*at] & (m - 1)) == m - 1; for (int i = 1; i < len; i++) { v = v << 8 | p[*at + i]; all = all && p[*at + i] == 0xff; } *at += len; return !id && all ? UINT64_MAX - 1 : v; }   // UINT64_MAX - 1: unknown size
+static bool decode_webm_opus(Sound *s, const uint8_t *b, size_t n) {
+    OpusOut u = {0}; uint64_t track = 0; bool opus = false, here = false, cur_opus = false; const uint8_t *priv = NULL, *cur_priv = NULL; size_t privn = 0, cur_privn = 0; uint64_t cur_track = 0;
+    // walk: masters (Segment, Cluster, BlockGroup, Tracks, TrackEntry) are entered, everything else skipped
+    for (size_t at = 0; at < n;) { uint64_t id = ebml_num(b, n, &at, true), size = ebml_num(b, n, &at, false); if (id == UINT64_MAX || size == UINT64_MAX) break; bool unknown = size == UINT64_MAX - 1;
+        if (id == 0x18538067 || id == 0x1F43B675 || id == 0xA0 || id == 0x1654AE6B) continue;   // Segment, Cluster, BlockGroup, Tracks: go inside
+        if (id == 0xAE) { cur_track = 0; cur_opus = here = false; cur_priv = NULL; continue; }   // TrackEntry: inside (its fields follow)
+        if (unknown || at + size > n) break; const uint8_t *d = b + at;
+        if (id == 0xD7) { uint64_t v = 0; for (size_t i = 0; i < size; i++) v = v << 8 | d[i]; cur_track = v; if (here) track = v; }   // TrackNumber
+        else if (id == 0x86) cur_opus = size == 6 && !memcmp(d, "A_OPUS", 6);   // CodecID
+        else if (id == 0x63A2) { cur_priv = d; cur_privn = size; }   // CodecPrivate
+        if (!opus && cur_opus && cur_priv) { opus = here = true; track = cur_track; priv = cur_priv; privn = cur_privn; }   // the first Opus track
+        if ((id == 0xA3 || id == 0xA1) && opus) {   // SimpleBlock / Block
+            if (!u.d) { if (!priv || !opus_head(&u, priv, privn)) return false; }
+            size_t q = 0; uint64_t tn = ebml_num(d, size, &q, false); if (tn != track || q + 3 > size) { at += size; continue; } int flags = d[q + 2]; q += 3; int lacing = (flags >> 1) & 3;
+            if (!lacing) opus_packet(&u, d + q, size - q);
+            else { int frames = d[q++] + 1; size_t sz[256]; size_t total = 0;
+                if (lacing == 1) { for (int i = 0; i < frames - 1; i++) { size_t v = 0; uint8_t c; do { c = d[q++]; v += c; } while (c == 255 && q < size); sz[i] = v; total += v; } }
+                else if (lacing == 3) { size_t q2 = q; uint64_t first = ebml_num(d, size, &q2, false); sz[0] = (size_t)first; total = sz[0]; for (int i = 1; i < frames - 1; i++) { size_t q3 = q2; uint64_t raw = ebml_num(d, size, &q2, false); int len = (int)(q2 - q3); int64_t bias = ((int64_t)1 << (7 * len - 1)) - 1; sz[i] = (size_t)((int64_t)sz[i - 1] + (int64_t)raw - bias); total += sz[i]; } q = q2; }
+                else { size_t each = (size - q) / frames; for (int i = 0; i < frames - 1; i++) sz[i] = each; total = each * (frames - 1); }
+                if (q + total > size) { at += size; continue; } sz[frames - 1] = size - q - total; for (int i = 0; i < frames; i++) { opus_packet(&u, d + q, sz[i]); q += sz[i]; } } }
+        at += size; }
+    if (!u.d) return false; return opus_done(s, &u); }
 static bool decode_other(Sound *s, const uint8_t *b, size_t n) {
+    if (n > 36 && !memcmp(b, "OggS", 4) && !memcmp(b + 28, "OpusHead", 8)) return decode_ogg_opus(s, b, n);
+    if (n > 4 && !memcmp(b, "\x1a\x45\xdf\xa3", 4)) return decode_webm_opus(s, b, n);
     if (n > 12 && !memcmp(b, "RIFF", 4)) { drwav_uint64 f; unsigned ch, rate; drwav_int16 *o = drwav_open_memory_and_read_pcm_frames_s16(b, n, &ch, &rate, &f, NULL); return decoded(s, o, f, ch, rate); }
     if (n > 4 && !memcmp(b, "fLaC", 4)) { drflac_uint64 f; unsigned ch, rate; drflac_int16 *o = drflac_open_memory_and_read_pcm_frames_s16(b, n, &ch, &rate, &f, NULL); return decoded(s, o, f, ch, rate); }
     if (n > 4 && (!memcmp(b, "ID3", 3) || (b[0] == 0xff && (b[1] & 0xe0) == 0xe0))) { drmp3_config c; drmp3_uint64 f; drmp3_int16 *o = drmp3_open_memory_and_read_pcm_frames_s16(b, n, &c, &f, NULL); return decoded(s, o, f, c.channels, c.sampleRate); }
