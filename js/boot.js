@@ -223,6 +223,10 @@
   // frame it shows (20 ms on a PC, about 55 on the Switch: the Museum's 90 ms frames were his beam). Same values; empty pixels stay
   // clear. ?beamjs: as the game does it
   if (!/beamjs/.test(nx.query)) (PATCH['js/render/native-beams.js'] ||= []).push(['const rgba=this.image.data;for(let i=0;i<this.pixels.length;i++){const c=this.pixels[i],p=i*4;rgba[p]=(c&31)*255/31;rgba[p+1]=((c>>>5)&31)*255/31;rgba[p+2]=((c>>>10)&31)*255/31;rgba[p+3]=c?255:0;}', 'nx.rgb555(this.pixels,this.image.data,1);']);
+  // a fight's sounds (js/engine/native-audio.js preload): 24 loads at a time, not 6. Each one waits at least a frame (finished decodes
+  // come back once a frame), so 280 sounds took at least 47 frames of the loading bar; now the decode workers set the pace (on the
+  // Switch 38 frames, 0.63 s, with host.c's sound lane). ?snd6: as the game has it
+  if (!/snd6/.test(nx.query)) (PATCH['js/engine/native-audio.js'] ||= []).push(['let cursor=0;await Promise.all(Array.from({length:Math.min(6,jobs.length)}', 'let cursor=0;await Promise.all(Array.from({length:Math.min(24,jobs.length)}']);
   // a widescreen fight (Options > Display > Widescreen): the desert's heat (the haze, its warm veil and the rising bands) covered only
   // the 4:3 middle of the 16:9 stage, leaving a seam at each 4:3 edge. Here it spans the whole stage, as the stage picture does. ?heat43: as the game draws it
   if (!/heat43/.test(nx.query)) (PATCH['js/game/native-test.js'] ||= []).push(["if(type==='heat'){", "if(type==='heat'){if(this.stage?.hasSides?.()&&v[2]<1920)v=[0,v[1],1920,v[3]];"]);

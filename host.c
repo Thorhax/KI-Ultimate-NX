@@ -296,14 +296,17 @@ static void decode(Job *j) { int k;
     if (j->kind == 2) { j->snd = calloc(1, sizeof *j->snd); j->snd->refs = 1; sound_pitch(j->snd, j->from, j->ratio); sound_count(j->snd); sound_unref(j->from); return; }
     uint8_t *p = webp(j->in, j->len, &j->w, &j->h); if (!p) p = stbi_load_from_memory(j->in, (int)j->len, &j->w, &j->h, &k, 4); free(j->in); j->in = NULL; if (p) premultiply(p, p, (size_t)j->w * j->h); j->out = p; }
 static double wk_ms[8], wk_wait[8]; static int wk_n[8]; static double wk_in[8];   // worker time per job kind (nx.workStats)
-static void work(void) { for (;;) { LOCK; while (!todo) WAIT; Job *j = todo; todo = j->next; if (!todo) todo_end = &todo; UNLOCK; if (j->id < 0) return; LOCK; working++; UNLOCK; int kd = j->kind & 7; double in = (double)j->len, t0 = now_ms(); decode(j); double dt = now_ms() - t0; LOCK; wk_ms[kd] += dt; wk_n[kd]++; wk_in[kd] += in; working--; j->next = done_; done_ = j; UNLOCK; } }
+// sounds (decode, pitch) go in a lane of their own that the workers take first: a fighter's 280 short sounds no longer queue behind
+// the stage's big pictures (the Museum's: the fight's audio waited 3 s). ?nofastsnd: one lane
+static Job *fast_, **fast_end_ = &fast_;
+static void work(void) { for (;;) { LOCK; while (!todo && !fast_) WAIT; Job *j; if (fast_) { j = fast_; fast_ = j->next; if (!fast_) fast_end_ = &fast_; } else { j = todo; todo = j->next; if (!todo) todo_end = &todo; } UNLOCK; if (j->id < 0) return; LOCK; working++; UNLOCK; int kd = j->kind & 7; double in = (double)j->len, t0 = now_ms(); decode(j); double dt = now_ms() - t0; LOCK; wk_ms[kd] += dt; wk_n[kd]++; wk_in[kd] += in; working--; j->next = done_; done_ = j; UNLOCK; } }
 static JSValue js_work_stats(JSContext *c, JSValueConst t, int n, JSValueConst *v) { char b[400]; int o = 0; LOCK; for (int k = 0; k < 8; k++) if (wk_n[k]) o += snprintf(b + o, sizeof b - o, "%skind %d: %d jobs %.0f ms %.1f MB in", o ? ", " : "", k, wk_n[k], wk_ms[k], wk_in[k] / 1048576), wk_n[k] = 0, wk_ms[k] = wk_in[k] = 0; UNLOCK; b[o] = 0; return JS_NewString(c, b); }
 #ifdef __SWITCH__
 static void worker(void *a) { work(); }
 #else
 static void *worker(void *a) { work(); return NULL; }
 #endif
-static void push(Job *j) { j->next = NULL; LOCK; *todo_end = j; todo_end = &j->next; UNLOCK; WAKE; }
+static void push(Job *j) { static int lanes = -1; if (lanes < 0) lanes = !strstr(query, "nofastsnd"); j->next = NULL; LOCK; if (lanes && j->id >= 0 && (j->kind == 1 || j->kind == 2)) { *fast_end_ = j; fast_end_ = &j->next; } else { *todo_end = j; todo_end = &j->next; } UNLOCK; WAKE; }
 static JSValue js_read_async(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // readAsync(id, name[, offset, length]): read on a decode worker; decoded() hands back an ArrayBuffer or null. false: not there
     const char *s = JS_ToCString(c, v[1]); if (!s) return JS_EXCEPTION; int pak; PakFile *k = pak_find(s, &pak); char p[768]; full(p, sizeof p, s); JS_FreeCString(c, s); struct stat st; int64_t size;
     // a loose file: no stat here (milliseconds on the Switch's SD card, 13 in one frame of the main menu's music): the worker

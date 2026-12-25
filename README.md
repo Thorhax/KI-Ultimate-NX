@@ -35,6 +35,10 @@ generates `out/arc_ki1.c` / `out/arc_ki2.c` from your own data build, so the NRO
   step). The fight itself is unchanged: the same state hash either way. KI2 Fulgore's eye laser turns
   its 320 x 240 picture into RGBA in C instead of 76,800 pixels in script each frame (`?beamjs`): that was the Museum's
   90 ms frames
+- fight sounds: the mirror-match pitch shifter is 5x faster (the same samples: the grain search works out the target once
+  a grain and reads candidates from a float copy), sounds have a lane of their own ahead of pictures on the decode
+  workers (`?nofastsnd`), and the preload runs 24 loads at a time instead of 6 (`?snd6`). Loading fighter audio on the
+  Switch: a mirror match 3.0 to 1.1 s, other fights 0.75 to 0.63 s
 - `pack.py`, `sky.py`, `bake.py` - build the game pack, KI2 skies and baked art
 - `rig/`, `sync.py`, `go.sh`, `quit.sh` - dev-console scripts (FTP login is read from a separate rig.env, never stored here)
 - `third/` - QuickJS-ng (MIT), stb_image / stb_truetype / stb_vorbis (public domain / MIT), dr_wav / dr_flac / dr_mp3 (public domain / MIT-0)

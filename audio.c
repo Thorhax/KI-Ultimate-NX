@@ -104,10 +104,18 @@ bool sound_decode(Sound *s, const uint8_t *b, size_t n) {   // WAV (8/16 bit PCM
 void sound_pitch(Sound *o, const Sound *s, double ratio) {   // dcs.js DCS.pitched: same length, other pitch (40 ms Hann grains, lined up)
     int sr = s->rate, N = lrint(sr * .04), H, T = lrint(sr * .008), len = s->len, ch = s->ch; if (N < 64) N = 64; H = N >> 1; float *w = malloc(N * sizeof *w), *y = calloc((size_t)len * ch + 1, sizeof *y); for (int k = 0; k < N; k++) w[k] = .5f - .5f * cosf(2 * (float)M_PI * k / N);
     #define AT(c, p) ({ double p_ = (p); int i_ = (int)p_; float f_ = p_ - i_; p_ >= 0 && i_ + 1 < len ? s->pcm[i_ * ch + (c)] * (1 - f_) + s->pcm[(i_ + 1) * ch + (c)] * f_ : 0.f; })
+    // the grain search, the costly part (57 sounds of a mirror match took 1.2 s of worker time on a PC): the target's samples are the
+    // same for every candidate (worked out once a grain, not 125 times), and a candidate's are read from a float copy of channel 0 at
+    // offsets and weights worked out once (q is whole, so q + k * ratio splits into q + whole part, fraction). Same search, same result
+    int K = (H + 3) / 4; float *s0 = malloc(((size_t)len + 1) * sizeof *s0), *A = malloc(K * sizeof *A), *fk = malloc(K * sizeof *fk); int *ik = malloc(K * sizeof *ik);
+    for (int i = 0; i < len; i++) s0[i] = s->pcm[(size_t)i * ch]; s0[len] = 0; for (int j = 0; j < K; j++) { double p = 4.0 * j * ratio; ik[j] = (int)p; fk[j] = (float)(p - ik[j]); }
     double prev = -1; for (int o2 = 0, g = 0; o2 < len; o2 += H, g++) { int best = o2; if (prev >= 0) { double want = prev + H * ratio; float score = -INFINITY; int a = o2 - T < 0 ? 0 : o2 - T, b = o2 + T > len - 1 ? len - 1 : o2 + T;
-            for (int q = a; q <= b; q += 2) { float c = 0; for (int k = 0; k < H; k += 4) c += AT(0, q + k * ratio) * AT(0, want + k * ratio); if (c > score) { score = c; best = q; } } }
+            for (int j = 0; j < K; j++) A[j] = AT(0, want + 4.0 * j * ratio);
+            for (int q = a; q <= b; q += 2) { float c = 0; if (q + ik[K - 1] + 1 < len) { const float *z = s0 + q; for (int j = 0; j < K; j++) { const float *zz = z + ik[j]; c += (zz[0] * (1 - fk[j]) + zz[1] * fk[j]) * A[j]; } }
+                else for (int j = 0; j < K; j++) c += AT(0, q + 4.0 * j * ratio) * A[j];
+                if (c > score) { score = c; best = q; } } }
         prev = best; for (int c = 0; c < ch; c++) for (int k = 0; k < N && o2 + k < len; k++) y[(o2 + k) * ch + c] += AT(c, best + k * ratio) * (!g && k < H ? 1 : w[k]); }
-    int16_t *p = malloc(2L * len * ch + 2); for (long i = 0; i < (long)len * ch; i++) p[i] = y[i] > 32767 ? 32767 : y[i] < -32768 ? -32768 : (int16_t)y[i]; free(w); free(y); o->ch = ch; o->rate = sr; o->len = len; o->pcm = p; }
+    int16_t *p = malloc(2L * len * ch + 2); for (long i = 0; i < (long)len * ch; i++) p[i] = y[i] > 32767 ? 32767 : y[i] < -32768 ? -32768 : (int16_t)y[i]; free(w); free(y); free(s0); free(A); free(fk); free(ik); o->ch = ch; o->rate = sr; o->len = len; o->pcm = p; }
 void sound_ref(Sound *s) { __atomic_add_fetch(&s->refs, 1, __ATOMIC_RELAXED); }
 long sound_bytes;   // PCM held by live sounds (nx.memParts)
 void sound_count(Sound *s) { if (s && s->pcm) __atomic_add_fetch(&sound_bytes, 2L * s->len * s->ch, __ATOMIC_RELAXED); }
