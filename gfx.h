@@ -23,6 +23,7 @@ void gfx_backdrop(int t, int x, int y, int w, int h);                  // the sc
 void gfx_clear(void);
 void gfx_draw(const GfxUniforms *u, const GfxState *s, int tex0, int tex1, const float *v, int vertices);
 void gfx_present(void);
+void gfx_shot(void);                                                     // PC: the next frame drawn in software to KI_SHOT_DIR/js<n>.ppm (nx.shot)
 void gfx_capture_arm(void);                                              // recording: copy the next presented picture out
 const uint8_t *gfx_capture_wait(void);                                   // ... and wait for it (RGBA, top row first; NULL: none)
 void gfx_stats(char *b, int n);

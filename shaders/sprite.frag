@@ -64,7 +64,8 @@ layout(std140, binding=0) uniform U {
       return mix(mix(outfitTexel(i),outfitTexel(i+ivec2(1,0)),f.x),
         mix(outfitTexel(i+ivec2(0,1)),outfitTexel(i+ivec2(1,1)),f.x),f.y);
     }
-    if (uRamp < 0) return texture(uTex, clamp(uv,uSampleBounds.xy,uSampleBounds.zw));
+    // flash.b -2 / -3 (the port's gl.js quadMix_): the batch's second texture, on unit 1
+    if (uRamp < 0) return vFlash.b < -1.5 ? texture(uRampTex, clamp(uv,uSampleBounds.xy,uSampleBounds.zw)) : texture(uTex, clamp(uv,uSampleBounds.xy,uSampleBounds.zw));
     // Interpolate colours after palette lookup; interpolating indices invents ramp entries.
     vec2 p = uv * vec2(textureSize(uTex, 0)) - 0.5, f = fract(p);
     ivec2 i = ivec2(floor(p));
@@ -206,4 +207,6 @@ layout(std140, binding=0) uniform U {
     if (uArt != 0 && !(uArt == 2 && rgb.r > rgb.g * 1.25 && rgb.r > rgb.b * 1.25))
       rgb = vec3(dot(rgb, vec3(.299,.587,.114)));
     o = vec4(rgb, c.a) * vTint.a;
+    // flash.b -1 / -3 (quadMix_): an added quad in a laid-over batch, alpha 0: ONE, ONE_MINUS_SRC_ALPHA adds it as ONE, ONE would
+    if ((vFlash.b < -0.5 && vFlash.b > -1.5) || vFlash.b < -2.5) o.a = 0.0;
   }

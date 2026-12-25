@@ -152,7 +152,7 @@ void gfx_backdrop(int id, int x, int y, int w, int h) {
     DkImageRect b = {0, 0, 0, (uint32_t)t->w, (uint32_t)t->h, 1}; dkCmdBufBlitImage(C, from, &a, &t->view, &b, DkBlitFlag_FilterLinear, 0);
     dkCmdBufBarrier(C, DkBarrier_Full, DkInvalidateFlags_Image); dirty_desc = true; }
 static DkMemBlock cap_mem, cap_buf; static DkImage cap_img; static bool cap_armed; static int cap_fr = -1;
-void gfx_capture_arm(void) { cap_armed = true; }
+void gfx_capture_arm(void) { cap_armed = true; } void gfx_shot(void) {}
 static void capture_cmds(void) {
     if (!cap_mem) { DkImageLayoutMaker m; dkImageLayoutMakerDefaults(&m, dev); m.flags = DkImageFlags_Usage2DEngine; m.format = DkImageFormat_RGBA8_Unorm; m.dimensions[0] = W; m.dimensions[1] = H; DkImageLayout l; dkImageLayoutInitialize(&l, &m);
         uint32_t al = dkImageLayoutGetAlignment(&l), sz = (dkImageLayoutGetSize(&l) + al - 1) & ~(al - 1); cap_mem = mem(sz + al, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image); dkImageInitialize(&cap_img, &l, cap_mem, 0);
