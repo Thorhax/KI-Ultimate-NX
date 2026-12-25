@@ -397,7 +397,17 @@
       if (/loadlog/.test(nx.query)) nx.print('pause menu warmed in ' + (nx.now() - t).toFixed(0) + ' ms'); };
     (PATCH['js/game/native-test.js'] ||= []).push(['this.panels.forEach(p=>{p.input.parentElement.hidden=true;p.run.hidden=true;p.reset.hidden=true;});\n  this.syncPause();this.updateHUD();', 'this.panels.forEach(p=>{p.input.parentElement.hidden=true;p.run.hidden=true;p.reset.hidden=true;});\n  this.syncPause();this.updateHUD();globalThis.warmPause_?.(this);']);
   }
-  if (!/gcold/.test(nx.query)) (PATCH['js/game/native-test.js'] ||= []).push(['this.vsLogo?.stop();this.applyBlitz();this.vsLoading.remove();', 'this.vsLogo?.stop();this.applyBlitz();globalThis.gcNow_?.();this.vsLoading.remove();']);
+  // the collection a fight's start would set off, done while the VS screen still shows; in a frame of its own before the screen
+  // changes (the logo still turning), as the match's start (playMatch, warmPause_, the fight page's first build) takes the next one
+  if (!/gcold/.test(nx.query)) (PATCH['js/game/native-test.js'] ||= []).push(/loadsplit0/.test(nx.query) ? ['this.vsLogo?.stop();this.applyBlitz();this.vsLoading.remove();', 'this.vsLogo?.stop();this.applyBlitz();globalThis.gcNow_?.();this.vsLoading.remove();']
+    : ['await this.vsDone;if(this.disposed)return;this.vsLogo?.stop();this.applyBlitz();this.vsLoading.remove();', 'await this.vsDone;if(this.disposed)return;globalThis.gcNow_?.();await nextFrame_();if(this.disposed)return;this.vsLogo?.stop();this.applyBlitz();this.vsLoading.remove();']);
+  // (Switch port) the end of a fight's load ran in one frame: the World (CPU machine + AI, 31 ms on the PC), the training tools
+  // (10 ms), a layout, then setStage's stage props (9 ms): ~90 ms on the PC, ~200 ms on the Switch, the VS clip (15 fps) standing
+  // still. Each now starts a frame of its own, at points where the screen is as it already is at the load's other awaits. ?loadsplit0: one frame
+  if (!/loadsplit0/.test(nx.query)) { globalThis.nextFrame_ = () => new Promise((r) => requestAnimationFrame(r));
+    (PATCH['js/game/native-test.js'] ||= []).push(
+      ['if(this.disposed){this.particleColours.release();return;}\n  this.particleBudgetBefore=', 'if(this.disposed){this.particleColours.release();return;}\n  await nextFrame_();if(this.disposed){this.particleColours.release();return;}\n  this.particleBudgetBefore='],
+      ['  this.tools=new KITrainingTools(this);\n  this.setLoading(\'Loading stage pack, props and music…\');\n  await this.setStage(', '  await nextFrame_();if(this.disposed)return;\n  this.tools=new KITrainingTools(this);\n  this.setLoading(\'Loading stage pack, props and music…\');\n  await nextFrame_();if(this.disposed)return;\n  await this.setStage(']); }
   if (!/vswait/.test(nx.query)) (PATCH['js/game/native-test.js'] ||= []).push(['   await this.vsDone;if(this.disposed)return;', '   if(this.disposed)return;'], ['  if(this.vsDone)await this.vsDone;', '']);
   // (Switch port) decoded sound is kept by two caches that never let go: the menu music (main.js custom, ~20 MB a track as
   // 48 kHz stereo) and the arcade's DCS tracks (dcs.js, every fighter's and stage's: ~150 MB a game). Over a ladder they

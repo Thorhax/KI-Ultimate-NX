@@ -57,8 +57,21 @@ generates `out/arc_ki1.c` / `out/arc_ki2.c` from your own data build, so the NRO
   frames later on the Switch while it fades in (`?picnow`: in place)
 - loading: the packs' reads, measured on the card (`nx.workStats()`, "packs"): each read costs ~2.3 ms before its first byte
   and the card serves one at a time, so the 256 KB blocks stay (`&pakblock=KB` tries others: smaller blocks read fewer bytes
-  but more often, and take longer). Reading through several files at once, or on a thread of its own, left a KI2 fight's
-  load as long as before (about 10.8 s from the VS screen): what it waits on is the main thread, not the card
+  but more often, and take longer). Reading through several files at once, or on a thread of its own, left a fight's load
+  as long as before. How long a fight takes to start is mostly the game's own design: in Versus (and `?match` tests) the
+  VS screen stays up for the Blitz code entry, 10 s from when it opens (`KIBlitz.SECONDS`, on unless turned off in the
+  game); in the ladders the fight starts when both VS clips have played (15 frames a second: a KI2 clip ~7 s). On the
+  Switch the loading behind them ends before that, or within a few tenths of a second of it
+- loading freezes: the KI2 skies' parts needed at once are inflated on the decode workers (`nx.inflateAsync`;
+  `?skyinflatenow`: in place), which took the Ship's 104 MB out of one 650 ms frame on the Switch (the VS clip standing
+  still); the end of a fight's load (the World and its CPU, the training tools, the stage props) runs over three frames
+  instead of one (`?loadsplit0`); and the collection a fight's start sets off has a frame of its own while the VS screen
+  still shows. The Ship's load, Switch: slowest frame while the stage loads 650 to ~125 ms, the VS screen's last frame
+  390 to ~280 ms (the match's start: its CPU, the pause menu's warm-up, the fight page's first layout)
+- long sessions: 45 ladder fights in one session on the Switch (each won as it starts): the script heap stays at
+  70-80 MB and ~200k objects, sound sits at its cap (~180 MB), and memory in use levels off at ~1.85 GB of the
+  application's ~3.2 GB; what still grew late was the GPU texture blocks (16 MB each, 720 MB from fight 37 on: free space
+  split between textures). Fight loads take as long at the 45th as at the first
 - PC checks: `nx.shot()` saves the next frame as `js<n>.ppm` in `KI_SHOT_DIR`; `nx.workStats()` gives each job kind's time and
   the packs' reads
 - `pack.py`, `sky.py`, `bake.py` - build the game pack, KI2 skies and baked art

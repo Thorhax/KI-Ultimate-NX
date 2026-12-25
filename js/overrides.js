@@ -58,9 +58,15 @@ const VIEW = { H: Uint16Array, i: Int32Array, I: Uint32Array, B: Uint8Array };
 // the .bin is read on a worker thread (?syncsky: in place, in one frame)
 globalThis.skyFile_ = async (url) => { const m = /kinst2\/stages\/(\d+)\/sky(?:-symbolic)?\.json\.gz$/.exec(url), b = m && (/syncsky/.test(nx.query) ? nx.read(`native/sky/${m[1]}.bin`) : await readAsync_(`native/sky/${m[1]}.bin`)); if (!b) return null; const n = new DataView(b).getUint32(4, true), h = JSON.parse(nx.text(new Uint8Array(b, 8, n))), top = 8 + n;
   const part = ([t, at, z, u]) => { const T = VIEW[t]; return z === u ? new T(b, top + at, u / T.BYTES_PER_ELEMENT | 0) : new T(nx.inflate(b, top + at, z, u), 0, u / T.BYTES_PER_ELEMENT | 0); };
-  for (const k in h) if (k !== 'frames' && Array.isArray(h[k])) h[k] = part(h[k]);
+  // the parts needed at once are inflated on the decode workers, all together (the Ship's: 104 MB from 6 parts, 0.4 s of one
+  // frame on the PC and 0.6 s on the Switch in place, the VS clip standing still); the cameras' parts later in place as before.
+  // ?skyinflatenow: all in place
+  const jobs = [], now = /skyinflatenow/.test(nx.query), later = (q, put) => { const [t, at, z, u] = q, T = VIEW[t]; if (now || z === u) { put(part(q)); return; } jobs.push(inflateAsync_(b, top + at, z, u).then((d) => put(new T(d, 0, u / T.BYTES_PER_ELEMENT | 0)))); };
+  for (const k in h) if (k !== 'frames' && Array.isArray(h[k])) later(h[k], (v) => { h[k] = v; });
   const near = [], open = (f) => { if (near.includes(f)) return f.open_; if (near.length > 7) near.shift().open_ = null; near.push(f); return f.open_ = { base: part(f.b), spans: part(f.s) }; };   // the cameras last shown stay unpacked
-  h.frames = h.frames.map((f) => f.base ? { index: f.index, part_: true, b: f.base, s: f.spans, open_: null, get base() { return open(this).base; }, get spans() { return open(this).spans; } } : f.map ? { index: f.index, part_: true, map: part(f.map) } : { index: f.index, plan: part(f.plan) }); return h; };
+  h.frames = h.frames.map((f) => { if (f.base) return { index: f.index, part_: true, b: f.base, s: f.spans, open_: null, get base() { return open(this).base; }, get spans() { return open(this).spans; } };
+    const o = f.map ? { index: f.index, part_: true, map: null } : { index: f.index, plan: null }; later(f.map || f.plan, (v) => { o[f.map ? 'map' : 'plan'] = v; }); return o; });
+  await Promise.all(jobs); return h; };
 globalThis.skyFileCheck_ = async (s, url, old) => { const o = await old(url), same = (a, b) => a.length === b.length && nx.differ(a, b) === -1; let bad = 0, n = 0; for (const k of ['sky', 'nodes', 'tiles', 'animated', 'literals', 'blocks', 'blockOffsets', 'commands']) if (o[k]?.length) { n++; if (!same(o[k], s[k])) bad++; } for (const [i, f] of o.frames) { const g = s.frames.get(i); for (const [p, q] of f.base ? [[f.base, g.base], [f.spans, g.spans]] : [[f, g]]) { n++; if (!same(p, q)) bad++; } } nx.print(`sky file ${url}: ${n} parts compared, ${bad} different; period ${o.period} ${s.period}, step ${o.cameraStep} ${s.cameraStep}, ${o.frames.size} ${s.frames.size} cameras`); };
 const load = async (url) => {
   const r = await fetch(url); if (!r.ok) throw Error('Cannot preload camera views ' + url); const b = await new Response(r.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer(), m = Object.create(M.Motion.prototype);

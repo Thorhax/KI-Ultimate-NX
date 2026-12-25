@@ -214,6 +214,8 @@ let decodeId = 0; const waiting = new Map();
 let readId = 0x60000000; G.readAsync_ = (p, off, len) => new Promise((ok) => { const id = readId++; waiting.set(id, [ok, () => ok(null)]); if (!nx.readAsync(id, p, off, len)) { waiting.delete(id); ok(off === undefined ? nx.read(p) : nx.read(p, off, len)); } });
 // gunzip on a worker too (the arcade snapshots, the skies' JSON...): a Response holds the promise until its bytes are asked for
 G.gunzipAsync_ = (b) => new Promise((ok, no) => { const id = readId++; waiting.set(id, [ok, () => no(new TypeError('bad gzip'))]); if (!nx.gunzipAsync(id, b)) { waiting.delete(id); try { ok(nx.gunzip(b)); } catch (e) { no(e); } } });
+// raw deflate data inflated on a worker (overrides.js skyFile_): an ArrayBuffer of `u` bytes; in place when it cannot be sent
+G.inflateAsync_ = (b, at, z, u) => new Promise((ok, no) => { const id = readId++; waiting.set(id, [ok, () => no(new TypeError('bad deflate data'))]); if (!nx.inflateAsync?.(id, b, at, z, u)) { waiting.delete(id); try { ok(nx.inflate(b, at, z, u)); } catch (e) { no(e); } } });
 // a picture of an image made on a worker (paint.js imgPicture): done(ArrayBuffer of premultiplied pixels | null); false: made in place
 G.pictureAsync_ = (W, H, img, x, y, w, h, shape, tones, done) => { const id = readId++; waiting.set(id, [done, () => done(null)]); if (nx.pictureAsync?.(id, W, H, img, x, y, w, h, shape, tones)) return true; waiting.delete(id); return false; };
 G.saveGz_ = (p, b) => new Promise((ok) => { const id = readId++; waiting.set(id, [ok, () => ok(false)]); if (!nx.saveGz(id, p, b)) { waiting.delete(id); ok(false); } });   // gzipped and written on a worker: true when written
