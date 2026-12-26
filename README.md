@@ -81,6 +81,15 @@ generates `out/arc_ki1.c` / `out/arc_ki2.c` from your own data build, so the NRO
 - `rig/`, `sync.py`, `go.sh`, `quit.sh` - dev-console scripts (FTP login is read from a separate rig.env, never stored here)
 - `third/` - QuickJS-ng (MIT), stb_image / stb_truetype / stb_vorbis (public domain / MIT), dr_wav / dr_flac / dr_mp3 (public domain / MIT-0)
 
+## Custom fighters and stages
+The game's custom packs work as on the PC: each folder of `switch/ki-ultimate/Custom Characters and Stages/` that holds a
+`pack.json` is a pack (a fighter: its sprites, colours, portrait and sounds; a stage: `stage.json` and its pictures and
+music), listed when the game starts. Copy the folders from the PC game's `Custom Characters and Stages` folder as they
+are. The Santa Jago add-on is a Windows installer that builds its pack from your own Killer Instinct (2013) install: run
+it on the PC, then copy its `Santa Jago` folder. Its sweets are a 3D effect (three.js, `Request` / `Headers` in
+`js/env.js` for its model loader). Stages whose picture is a 3D model show their preview picture, as fights here keep
+2D stages.
+
 ## Build
 - Switch: `sh build.sh` (devkitA64, libnx, deko3d; set `DEVKITPRO`) -> `out/ki-port.nro`
 - PC test build: `sh pc.sh "<query>" <frames> <timeout>`
