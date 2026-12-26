@@ -10,13 +10,17 @@
 static struct { int w, h; bool linear; uint8_t *p; } T[N]; static int next = 1, live, draws, verts, uploads, FW, FH, frame; static long bytes; static uint8_t *fb; static bool shot; double gfx_waited; static int freed[N], freed_n;
 static bool asked, shot_js; static int shots_js; void gfx_shot(void) { asked = true; }   // nx.shot: the next frame, as js<n>.ppm
 static bool wanted(int f) { const char *s = getenv("KI_SHOT_AT"); for (; s && *s; ) { if (atoi(s) == f) return true; s = strchr(s, ','); if (s) s++; } return false; }
-void gfx_init(int w, int h) { FW = w; FH = h; fb = calloc(w * h, 4); shot = wanted(0); } void gfx_exit(void) {}
+// KI_TEXTRACE=<file>: each texture's storage as it is made ("a id w h": first upload or a new size) and let go ("f id"), and "p"
+// at each frame: replayed by a script against the Switch renderer's block allocator (gfx_deko.c take / give) to compare ways to place them
+static FILE *trace_;
+bool gfx_tall_tiles;
+void gfx_init(int w, int h) { FW = w; FH = h; fb = calloc(w * h, 4); shot = wanted(0); if (getenv("KI_TEXTRACE")) trace_ = fopen(getenv("KI_TEXTRACE"), "w"); } void gfx_exit(void) {}
 int gfx_tex_new(void) { live++; if (freed_n) return freed[--freed_n]; if (next == N) { fprintf(stderr, "too many textures\n"); exit(1); } return next++; }
 static bool keep(void) { static int k = -1; if (k < 0) k = getenv("KI_SHOT_AT") != NULL; return k; }
-void gfx_tex_image(int t, int w, int h, const uint8_t *p) { uploads++; bytes += 4L * w * h; T[t].w = w; T[t].h = h; if (!keep()) return; T[t].p = realloc(T[t].p, 4L * w * h); if (p) memcpy(T[t].p, p, 4L * w * h); else memset(T[t].p, 0, 4L * w * h); }
+void gfx_tex_image(int t, int w, int h, const uint8_t *p) { uploads++; bytes += 4L * w * h; if (trace_ && (T[t].w != w || T[t].h != h)) fprintf(trace_, "a %d %d %d\n", t, w, h); T[t].w = w; T[t].h = h; if (!keep()) return; T[t].p = realloc(T[t].p, 4L * w * h); if (p) memcpy(T[t].p, p, 4L * w * h); else memset(T[t].p, 0, 4L * w * h); }
 void gfx_tex_sub(int t, int w, int h, const uint8_t *p) { uploads++; bytes += 4L * w * h; if (keep() && T[t].p) for (int y = 0; y < h && y < T[t].h; y++) memcpy(T[t].p + 4L * y * T[t].w, p + 4L * y * w, 4L * (w < T[t].w ? w : T[t].w)); }
 void gfx_tex_rect(int t, int x, int y, int w, int h, const uint8_t *p) { if (x < 0 || y < 0 || w < 1 || h < 1 || x + w > T[t].w || y + h > T[t].h) return; uploads++; bytes += 4L * w * h; if (keep() && T[t].p) for (int r = 0; r < h; r++) memcpy(T[t].p + 4L * ((y + r) * T[t].w + x), p + 4L * r * w, 4L * w); }
-void gfx_tex_filter(int t, bool l) { T[t].linear = l; } void gfx_tex_free(int t) { live--; free(T[t].p); T[t].p = NULL; freed[freed_n++] = t; }
+void gfx_tex_filter(int t, bool l) { T[t].linear = l; } void gfx_tex_free(int t) { live--; free(T[t].p); T[t].p = NULL; freed[freed_n++] = t; if (trace_ && T[t].w) fprintf(trace_, "f %d\n", t); T[t].w = T[t].h = 0; }
 void gfx_tex_copy_screen(int t) { if (shot && T[t].p && T[t].w == FW && T[t].h == FH) for (int y = 0; y < FH; y++) memcpy(T[t].p + 4L * y * FW, fb + 4L * (FH - 1 - y) * FW, 4L * FW); }
 // 4:3 sides (nx.backdrop), in software for screenshots: the rectangle averaged down to 1/32 (as the Switch's five halvings), then
 // stretched bilinearly to the texture's size; rows top first
@@ -41,6 +45,7 @@ void gfx_draw(const GfxUniforms *u, const GfxState *s, int a, int b, const float
             if (u->pulsePixel >= 0) { int r = c[0] * 31 + .5f, g = c[1] * 31 + .5f, b5 = c[2] * 31 + .5f, src = r | g << 5 | b5 << 10, sum = src + u->pulsePixel, carry = (src ^ u->pulsePixel ^ sum) & 33824, px5 = sum | (carry - (carry >> 5)); for (int k = 0; k < 3; k++) { c[k] = (px5 >> (5 * k) & 31) / 31.f; f[4 + k] = 1; } c[3] = f[7] = 1; f[11] = 0; }   // opaque, as the shader does it
             uint8_t *d = fb + (y * FW + x) * 4; float sa = (f[10] < -.5f && f[10] > -1.5f) || f[10] < -2.5f ? 0 : c[3] * f[7];   /* -1 / -3: added (alpha 0) */ for (int k = 0; k < 3; k++) { float base = c[k] * f[4 + k], r = (base + (fmaxf(f[8 + k], 0) * c[3] - base) * f[11]) * f[7], o = d[k] / 255.f, z = r * factor(s->src, r, sa, o), y2 = o * factor(s->dst, r, sa, o), e = s->subtract ? y2 - z : z + y2; d[k] = e <= 0 ? 0 : e >= 1 ? 255 : e * 255 + .5f; } } } }
 void gfx_present(void) {
+    if (trace_) { static int tn; fputs("p\n", trace_); if (++tn % 300 == 0) fflush(trace_); }
     if (shot) { char p[512]; if (shot_js) snprintf(p, sizeof p, "%s/js%d.ppm", getenv("KI_SHOT_DIR") ? getenv("KI_SHOT_DIR") : ".", ++shots_js); else snprintf(p, sizeof p, "%s/%d.ppm", getenv("KI_SHOT_DIR") ? getenv("KI_SHOT_DIR") : ".", frame); FILE *f = fopen(p, "wb"); if (f) { fprintf(f, "P6\n%d %d\n255\n", FW, FH); for (int i = 0; i < FW * FH; i++) fwrite(fb + i * 4, 1, 3, f); fclose(f); } } shot_js = asked; shot = wanted(++frame) || asked; asked = false;
     static struct timespec n; if (!n.tv_sec) clock_gettime(CLOCK_MONOTONIC, &n); n.tv_nsec += 16666667; if (n.tv_nsec >= 1000000000) { n.tv_nsec -= 1000000000; n.tv_sec++; } struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); if (t.tv_sec > n.tv_sec + 1) n = t; clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &n, NULL); }
 double gfx_block_mb(void) { return 0; }

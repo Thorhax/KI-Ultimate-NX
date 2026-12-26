@@ -11,6 +11,7 @@ typedef struct {            // the shader's uniforms, std140 (shaders/sprite.fra
 } GfxUniforms;
 enum { GFX_FLOATS = 12 };   // x y u v, tint rgba, flash rgba
 typedef struct { int src, dst; bool subtract; bool scissor; int sx, sy, sw, sh; } GfxState;   // src/dst are GL blend factors
+extern bool gfx_tall_tiles;   // deko3d's own tile heights (up to 16 GOBs, 128 rows), not the tightest fit (&tiles16)
 void gfx_init(int w, int h);
 void gfx_exit(void);
 int  gfx_tex_new(void);

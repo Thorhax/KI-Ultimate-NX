@@ -15,8 +15,9 @@ static DkDevice dev; static DkQueue queue; static DkSwapchain chain; static DkMe
 static DkImage fb[FB]; static DkShader vs, fs;
 static struct { DkCmdBuf cmd; DkMemBlock cmd_mem, staging, verts; DkFence fence; uint32_t st, vt; bool pending; int dead[MAX_TEX], dead_n; } fr[FRAMES];
 static int cur, slot = -1, W, H, hw; static Tex tex[MAX_TEX]; static int free_ids[MAX_TEX], free_n, next_id = 1;
+bool gfx_tall_tiles;
 static Block blocks[128]; static int block_n; static bool dirty_desc, bound; static GfxUniforms last_u; static GfxState last_s; static int last_t[2]; static bool have_u, have_s;
-static struct { int draws, verts, uploads, live, stalls; long bytes; } st;
+static struct { int draws, verts, uploads, live, stalls; long bytes; } st; static long tex_taken, tex_pixels;   // live textures' memory / their w*h*4
 static void deko_log(void *u, const char *ctx, DkResult r, const char *m) { if (r != DkResult_Success || m) { printf("deko3d %s: %d %s\n", ctx ? ctx : "", r, m ? m : ""); FILE *f = fopen("sdmc:/switch/ki-ultimate/native/deko.txt", "a"); if (f) { fprintf(f, "%s: %d %s\n", ctx ? ctx : "", r, m ? m : ""); fclose(f); } } }
 static DkMemBlock mem(uint32_t size, uint32_t flags) { DkMemBlockMaker m; dkMemBlockMakerDefaults(&m, dev, (size + 0xFFF) & ~0xFFFu); m.flags = flags; return dkMemBlockCreate(&m); }
 #define CPU_MEM (DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)
@@ -33,7 +34,7 @@ static bool take(uint32_t size, uint32_t align, int *b, uint32_t *off) {
 static void give(int b, uint32_t off, uint32_t size) { Span **p = &blocks[b].free, *prev = NULL; while (*p && (*p)->off < off) { prev = *p; p = &(*p)->next; }
     Span *n = *p; if (prev && prev->off + prev->size == off) { prev->size += size; if (n && prev->off + prev->size == n->off) { prev->size += n->size; prev->next = n->next; free(n); } return; }
     if (n && off + size == n->off) { n->off = off; n->size += size; return; } Span *s = malloc(sizeof *s); s->off = off; s->size = size; s->next = n; *p = s; }
-static void reap(int f) { for (int i = 0; i < fr[f].dead_n; i++) { Tex *t = &tex[fr[f].dead[i]]; if (t->size) give(t->block, t->off, t->size); memset(t, 0, sizeof *t); free_ids[free_n++] = fr[f].dead[i]; } fr[f].dead_n = 0; }
+static void reap(int f) { for (int i = 0; i < fr[f].dead_n; i++) { Tex *t = &tex[fr[f].dead[i]]; if (t->size) { give(t->block, t->off, t->size); tex_taken -= t->size; tex_pixels -= 4L * t->w * t->h; } memset(t, 0, sizeof *t); free_ids[free_n++] = fr[f].dead[i]; } fr[f].dead_n = 0; }
 
 // ---- frames ----
 static void start(void) {   // waits until the GPU is done with this frame's memory
@@ -114,10 +115,15 @@ static void put(int id, const uint8_t *p) {
 #endif
     dirty_desc = true; st.uploads++; st.bytes += n; if (++hw % 1500 == 0) more(); }
 void gfx_tex_image(int id, int w, int h, const uint8_t *p) {
-    Tex *t = &tex[id]; if (!id || w < 1 || h < 1) return; if (t->size && (t->w != w || t->h != h)) { more(); give(t->block, t->off, t->size); t->size = 0; }
-    if (!t->size) { DkImageLayoutMaker m; dkImageLayoutMakerDefaults(&m, dev); m.flags = DkImageFlags_Usage2DEngine; m.format = DkImageFormat_RGBA8_Unorm; m.dimensions[0] = w; m.dimensions[1] = h; DkImageLayout l; dkImageLayoutInitialize(&l, &m);
+    Tex *t = &tex[id]; if (!id || w < 1 || h < 1) return; if (t->size && (t->w != w || t->h != h)) { more(); give(t->block, t->off, t->size); tex_taken -= t->size; tex_pixels -= 4L * t->w * t->h; t->size = 0; }
+    if (!t->size) { DkImageLayoutMaker m; dkImageLayoutMakerDefaults(&m, dev); m.flags = DkImageFlags_Usage2DEngine; m.format = DkImageFormat_RGBA8_Unorm; m.dimensions[0] = w; m.dimensions[1] = h;
+        // the tile height (in 8-row GOBs) that pads the height least, the tallest of equals: deko3d takes the smallest power of two
+        // over the height, up to 16, so a 643-row picture took 768 rows (textures 1.45x their pixels in a ladder; ~1.1x so)
+        if (!gfx_tall_tiles) { int g = (h + 7) / 8, best = 4, least = 1 << 30; for (int k = 4; k >= 0; k--) { int b = 1 << k, pad = (g + b - 1) / b * b; if (pad < least) { least = pad; best = k; } }
+            m.flags |= DkImageFlags_CustomTileSize; m.tileSize = (DkTileSize)best; }
+        DkImageLayout l; dkImageLayoutInitialize(&l, &m);
         uint32_t al = dkImageLayoutGetAlignment(&l), sz = (dkImageLayoutGetSize(&l) + 0x1FF) & ~0x1FFu; if (al < 0x200) al = 0x200; if (!take(sz, al, &t->block, &t->off)) { deko_log(NULL, "textures", 2, "out of memory"); return; }
-        t->size = sz; t->w = w; t->h = h; dkImageInitialize(&t->img, &l, blocks[t->block].mem, t->off); dkImageViewDefaults(&t->view, &t->img); dkImageDescriptorInitialize((DkImageDescriptor *)dkMemBlockGetCpuAddr(desc_mem) + id, &t->view, false, false); dirty_desc = true; }
+        t->size = sz; t->w = w; t->h = h; tex_taken += sz; tex_pixels += 4L * w * h; dkImageInitialize(&t->img, &l, blocks[t->block].mem, t->off); dkImageViewDefaults(&t->view, &t->img); dkImageDescriptorInitialize((DkImageDescriptor *)dkMemBlockGetCpuAddr(desc_mem) + id, &t->view, false, false); dirty_desc = true; }
     note("tex %d %dx%d block %d+%x size %x\n", id, w, h, t->block, t->off, t->size); if (p) put(id, p); }
 void gfx_tex_sub(int id, int w, int h, const uint8_t *p) { Tex *t = &tex[id]; if (!t->size || t->w != w || t->h != h) { gfx_tex_image(id, w, h, p); return; } dkCmdBufBarrier(C, DkBarrier_Full, 0); put(id, p); }
 void gfx_tex_rect(int id, int x, int y, int w, int h, const uint8_t *p) { Tex *t = &tex[id]; uint32_t n = 4u * w * h; if (!t->size || x < 0 || y < 0 || w < 1 || h < 1 || x + w > t->w || y + h > t->h || n > STAGING) return;
@@ -170,4 +176,4 @@ const uint8_t *gfx_capture_wait(void) {   // the picture armed before the last g
 void gfx_capture_free(void) { if (cap_mem) { dkQueueWaitIdle(queue); dkMemBlockDestroy(cap_buf); dkMemBlockDestroy(cap_mem); cap_mem = cap_buf = NULL; } }
 void gfx_present(void) { bind(); if (cap_armed) { cap_armed = false; capture_cmds(); } submit(); dkQueuePresentImage(queue, chain, slot); slot = -1; static bool told; if (!told && dkQueueIsInErrorState(queue)) { told = true; deko_log(NULL, "queue", 99, "GPU fault: nothing is drawn from here on"); } cur = (cur + 1) % FRAMES; start(); gfx_clear(); }   // the page does not clear by itself, and a compressed target must be cleared before it is drawn on
 double gfx_block_mb(void) { double m = 0; for (int i = 0; i < block_n; i++) m += dkMemBlockGetSize(blocks[i].mem); return m / 1048576.; }
-void gfx_stats(char *b, int n) { snprintf(b, n, "draws %d verts %d uploads %d (%.1f MB) textures %d in %d blocks, stalls %d", st.draws, st.verts, st.uploads, st.bytes / 1048576., st.live, block_n, st.stalls); int live = st.live; memset(&st, 0, sizeof st); st.live = live; }
+void gfx_stats(char *b, int n) { snprintf(b, n, "draws %d verts %d uploads %d (%.1f MB) textures %d in %d blocks (%.0f MB for %.0f MB of pixels), stalls %d", st.draws, st.verts, st.uploads, st.bytes / 1048576., st.live, block_n, tex_taken / 1048576., tex_pixels / 1048576., st.stalls); int live = st.live; memset(&st, 0, sizeof st); st.live = live; }

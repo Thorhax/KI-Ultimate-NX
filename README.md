@@ -140,7 +140,28 @@ arcade code: the KI1 and KI2 programs in C are separate modules (`native/arc_ki1
 - long sessions: 45 ladder fights in one session on the Switch (each won as it starts): the script heap stays at
   70-80 MB and ~200k objects, sound sits at its cap (~180 MB), and memory in use levels off at ~1.85 GB of the
   application's ~3.2 GB; what still grew late was the GPU texture blocks (16 MB each, 720 MB from fight 37 on: free space
-  split between textures). Fight loads take as long at the 45th as at the first
+  split between textures). Fight loads take as long at the 45th as at the first. A 12-fight trace of every texture made and
+  freed (`KI_TEXTRACE=<file>` on the PC), replayed through the blocks with other placements (best fit, empty blocks given
+  back, big pictures apart), changed little: the waste was in the pictures' own padding. deko3d gives a picture tiles of up
+  to 16 GOBs (128 rows), so a 643-row picture took 768; `gfx_deko.c` now picks the tile height that pads least (`&tiles16`:
+  deko3d's). Switch, the same 3-fight ladder: textures 486 to 373 MB for ~336 MB of pixels, blocks 32 to 25
+- stock clocks (CPU 1020 MHz, GPU 768): a sweep of all 30 stages put KI1's at 51-58 fps and KI2's at 28-56. The Tiger
+  Shrine ran at 4 fps: its Ultimate stage sky (Options > Display > Stage Sky, on by default) makes a mask of the sky for each
+  of the stage's 794 camera views, a flood fill in script that took longer than a frame on the Switch, so the fight crawled
+  for over a minute while they were made. The fill is now in C (host.c `skyMask`: the same rules, the same pixels; 0.34 ms
+  a view against 21.7 on the PC, all 794 the same, `?skymaskjs`). The sky and its birds are drawn as two textures on the GPU
+  instead of being put together in a 2D canvas at four times the arcade's size each frame (`?skyboxcanvas`); only the part of
+  the birds' picture they are in is read and sent up (`?birdsfull`; `?birdcheck` counts drawn pixels outside the parts: none
+  over 1800 frames); and three.js drew the birds' materials (transparent, double sided) in two passes by flipping their side
+  and marking them changed, so it chose their programs again twice a frame each: they now draw through two fixed copies
+  (`?notwins`). The same picture at the same step each way. On the Switch the stage went from 4 fps to 28-36; the birds still
+  take ~10 ms a frame there (three.js ~6, their animation ~2, the read ~2), without them it runs at 53-60
+- other fights at stock: the KI1 score lettering scan in C (`nx.scoreRows`, `?scorejs`), a stage's nearest camera view and a KI2
+  prop's camera projection looked up once per camera position, the KI2 skies' scroll offsets worked out once per speed,
+  opaque pictures sent up without the premultiply pass, the 15-bit colours turned into RGBA from one table. Seeded fights on
+  8 stages: same hashes, the same pictures at the same step. Switch, one fight step and its drawing (each timed over
+  1800 steps, in turn, one session): Glacius 22.2 to 20.0 ms, Spinal's Ship 22.0 to 21.0. That is still over a 60 fps frame (16.7 ms),
+  so these stages take two steps a frame and show 30 fps (both steps fit, so the fight keeps its speed)
 - PC checks: `nx.shot()` saves the next frame as `js<n>.ppm` in `KI_SHOT_DIR`; `nx.workStats()` gives each job kind's time and
   the packs' reads
 - `pack.py`, `sky.py`, `bake.py` - build the game pack, KI2 skies and baked art

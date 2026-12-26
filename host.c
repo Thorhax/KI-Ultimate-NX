@@ -300,10 +300,13 @@ static JSValue bitmap_new(JSContext *c, int w, int h, uint8_t *px) {
 static JSValue js_bitmap_close(JSContext *c, JSValueConst t, int n, JSValueConst *v) { Bitmap *b = JS_GetOpaque(t, bitmap_id); if (b) { if (b->busy) b->closing = true; else bitmap_drop(b); } return JS_UNDEFINED; }
 static JSValue js_bitmap_pixels(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
     Bitmap *b = JS_GetOpaque(t, bitmap_id); return b && b->px ? JS_NewArrayBufferCopy(c, b->px, 4L * b->w * b->h) : JS_NULL; }
-static void premultiply(uint8_t *d, const uint8_t *s, size_t px) {
-    for (size_t i = 0; i < px; i++, d += 4, s += 4) { unsigned a = s[3]; if (a == 255) memcpy(d, s, 4); else if (!a) memset(d, 0, 4);
-        else { for (int k = 0; k < 3; k++) { unsigned x = s[k] * a + 128; d[k] = (x + (x >> 8)) >> 8; } d[3] = a; } }
+static void premultiply(uint8_t *d, const uint8_t *s, size_t px) {   // opaque runs copied whole (or left, in place)
+    for (size_t i = 0; i < px; ) { size_t j = i; while (j < px && s[j * 4 + 3] == 255) j++;
+        if (j > i) { if (d != s) memcpy(d + i * 4, s + i * 4, (j - i) * 4); i = j; continue; }
+        const uint8_t *q = s + i * 4; uint8_t *o = d + i * 4; unsigned a = q[3]; if (!a) memset(o, 0, 4);
+        else { for (int k = 0; k < 3; k++) { unsigned x = q[k] * a + 128; o[k] = (x + (x >> 8)) >> 8; } o[3] = a; } i++; }
 }
+static bool opaque_(const uint8_t *s, size_t px) { for (size_t i = 0; i < px; i++) if (s[i * 4 + 3] != 255) return false; return true; }
 static uint8_t *bytes_of(JSContext *c, JSValueConst v, size_t *len) {   // ArrayBuffer or typed array
     // asked the right way round: the wrong getter raises an error, and its back-trace cost some 20 us on the Switch, per array and call
     uint8_t *b; *len = 0; if (JS_GetTypedArrayType(v) < 0) { if (!JS_IsArrayBuffer(v)) return NULL; b = JS_GetArrayBuffer(c, len, v); if (!b) JS_FreeValue(c, JS_GetException(c)); return b; }
@@ -495,8 +498,9 @@ static JSValue js_unmultiply(JSContext *c, JSValueConst t, int n, JSValueConst *
 // ---- the game's whole-picture loops (320x240 arcade pixels), done here for js/overrides.js ----
 static JSValue js_rgb555(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // rgb555(u16 pixels, rgba[, clear]): opaque; clear: 0 pixels clear (alpha 0)
     size_t a, b; uint16_t *s = (uint16_t *)bytes_of(c, v[0], &a); uint8_t *d = bytes_of(c, v[1], &b); if (!s || !d) return JS_UNDEFINED;
-    static uint8_t five[32]; if (!five[31]) for (int i = 0; i < 32; i++) five[i] = (uint8_t)lrint(i * 255 / 31.0);
-    size_t m = a / 2 < b / 4 ? a / 2 : b / 4; bool clr = n > 2 && JS_ToBool(c, v[2]); for (size_t i = 0; i < m; i++, d += 4) { unsigned x = s[i]; d[0] = five[x & 31]; d[1] = five[x >> 5 & 31]; d[2] = five[x >> 10 & 31]; d[3] = clr && !x ? 0 : 255; } return JS_UNDEFINED; }
+    static uint8_t five[32]; static uint32_t lo[1024]; if (!five[31]) { for (int i = 0; i < 32; i++) five[i] = (uint8_t)lrint(i * 255 / 31.0); for (int i = 0; i < 1024; i++) lo[i] = five[i & 31] | (uint32_t)five[i >> 5] << 8; }
+    size_t m = a / 2 < b / 4 ? a / 2 : b / 4; bool clr = n > 2 && JS_ToBool(c, v[2]);   // red and green from one table, a pixel in one store
+    for (size_t i = 0; i < m; i++, d += 4) { unsigned x = s[i]; uint32_t p = lo[x & 1023] | (uint32_t)five[x >> 10 & 31] << 16 | (clr && !x ? 0u : 0xFF000000u); memcpy(d, &p, 4); } return JS_UNDEFINED; }
 static JSValue js_motion(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // motion(this view's u16, the one before, i8 row shifts): undo the xor (native-stage-motion.js decode)
     size_t a; uint16_t *p = (uint16_t *)bytes_of(c, v[0], &a), *q = (uint16_t *)bytes_of(c, v[1], &a); int8_t *r = (int8_t *)bytes_of(c, v[2], &a); if (!p || !q || !r) return JS_UNDEFINED;
     for (int y = 0; y < 240; y++) for (int x = 0; x < 320; x++) { int e = x - r[y]; if (e >= 0 && e < 320) p[y * 320 + x] ^= q[y * 320 + e]; } return JS_UNDEFINED; }
@@ -510,6 +514,38 @@ static JSValue js_shares(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
 
 // ---- the page (js/page.js): pictures are premultiplied RGBA ----
 #define NUM(i) ({ double x_ = 0; JS_ToFloat64(c, &x_, v[i]); x_; })
+// skyMask(pixels u16[76800], rgba[76800 * 4], W, LIM, horizon): native-stage-motion.js skyMask, in C (the stage sky's mask of each
+// camera view took longer than a frame on the Switch, so a Tiger Shrine fight ran at 5 fps for over a minute while they were made).
+// The same rules, the same pixels cleared: black patches above LIM joined to the top row, or tall slivers (>= 24 rows, >= 40 px,
+// >= 3 px wide in a row); then black below them down to the horizon, reached from the cleared row LIM - 1. 4-neighbours, x < W
+static JSValue js_sky_mask(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
+    size_t pl, rl; const uint16_t *px = (const uint16_t *)bytes_of(c, v[0], &pl); uint8_t *rgba = bytes_of(c, v[1], &rl); int W = NUM(2), LIM = NUM(3), hor = NUM(4);
+    if (!px || !rgba || pl < 76800 * 2 || rl < 76800 * 4 || W < 1 || W > 320 || LIM < 1 || LIM > 240 || hor > 240) return JS_FALSE;
+    static uint8_t seen[76800]; static int32_t cells[76800]; static int rows[240]; memset(seen, 0, sizeof seen);
+    for (int s = 0; s < LIM * 320; s++) { if (s % 320 >= W || px[s] || seen[s]) continue;
+        int nc = 0, y0 = LIM, y1 = 0, most = 0; bool top = false; cells[nc++] = s; seen[s] = 1;
+        for (int k = 0; k < nc; k++) { int i = cells[k], x = i % 320, y = i / 320; if (!y) top = true; if (y < y0) y0 = y; if (y > y1) y1 = y; rows[y]++;
+            int nb[4] = {x + 1 < W ? i + 1 : -1, x > 0 ? i - 1 : -1, y + 1 < LIM ? i + 320 : -1, y > 0 ? i - 320 : -1};
+            for (int q = 0; q < 4; q++) { int j = nb[q]; if (j >= 0 && !px[j] && !seen[j]) { seen[j] = 1; cells[nc++] = j; } } }
+        for (int y = y0; y <= y1; y++) { if (rows[y] > most) most = rows[y]; rows[y] = 0; }
+        if (top || (y1 - y0 + 1 >= 24 && nc >= 40 && most >= 3)) for (int k = 0; k < nc; k++) memset(rgba + (size_t)cells[k] * 4, 0, 4); }
+    if (hor > LIM) { static uint8_t vis[76800]; memset(vis, 0, sizeof vis); int nc = 0;
+        for (int x = 0; x < W; x++) if (!rgba[((LIM - 1) * 320 + x) * 4 + 3]) cells[nc++] = (LIM - 1) * 320 + x;
+        for (int k = 0; k < nc; k++) { int i = cells[k], x = i % 320, y = i / 320;
+            int nb[4] = {x + 1 < W ? i + 1 : -1, x > 0 ? i - 1 : -1, y + 1 < hor ? i + 320 : -1, y > LIM ? i - 320 : -1};
+            for (int q = 0; q < 4; q++) { int j = nb[q]; if (j < 0 || j < LIM * 320 || px[j] || vis[j]) continue; vis[j] = 1; cells[nc++] = j; memset(rgba + (size_t)j * 4, 0, 4); } } }
+    return JS_TRUE; }
+// scoreRows(mul, col, lo, hi, last, top, bot): js/overrides.js's KI1 score lettering: rows 36..last, columns lo..hi-1 of the
+// arcade picture's multiply / colour layers (RGBA, 320 wide): a column's first and last row holding anything (top / bot, Int16,
+// index column - lo), then those pixels cleared (multiply white, colour black). Returns x0 | x1 << 16, or -1 when nothing is there
+static JSValue js_score_rows(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
+    size_t ml, cl, tl, bl; uint8_t *mul = bytes_of(c, v[0], &ml), *col = bytes_of(c, v[1], &cl); int16_t *top = (int16_t *)bytes_of(c, v[5], &tl), *bot = (int16_t *)bytes_of(c, v[6], &bl);
+    int lo = NUM(2), hi = NUM(3), last = NUM(4), x0 = -1, x1 = -1; if (!mul || !col || !top || !bot || lo < 0 || hi > 320 || hi <= lo || last > 239 || (size_t)(hi - lo) * 2 > tl || (size_t)(hi - lo) * 2 > bl) return JS_NewInt32(c, -2);
+    if ((size_t)(last + 1) * 320 * 4 > ml || (size_t)(last + 1) * 320 * 4 > cl) return JS_NewInt32(c, -2);
+    for (int y = 36; y <= last; y++) for (int i = lo; i < hi; i++) { size_t p = ((size_t)y * 320 + i) * 4;
+        if (col[p] | col[p + 1] | col[p + 2] || mul[p] != 255 || mul[p + 1] != 255 || mul[p + 2] != 255) { int k = i - lo; if (top[k] < 0) top[k] = y; bot[k] = y; if (x0 < 0 || k < x0) x0 = k; if (k > x1) x1 = k; }
+        mul[p] = mul[p + 1] = mul[p + 2] = 255; col[p] = col[p + 1] = col[p + 2] = 0; }
+    return JS_NewInt32(c, x0 < 0 ? -1 : x0 | x1 << 16); }
 static const Shape *shape_of(JSContext *c, JSValueConst v, Shape *s) { size_t l; float *f = JS_IsObject(v) ? (float *)bytes_of(c, v, &l) : NULL; if (!f) return NULL; memcpy(s, f, sizeof *s); return s; }
 static JSValue js_shape(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // shape(dst, w, h, shape, hole | null, keep | null, paint): Float32Arrays as in paint.h
     size_t l; uint8_t *d = bytes_of(c, v[0], &l); Shape a, b, k; const Shape *s = shape_of(c, v[3], &a), *h = shape_of(c, v[4], &b), *q = shape_of(c, v[5], &k); float *p = (float *)bytes_of(c, v[6], &l); if (d && s && p) paint_shape(d, NUM(1), NUM(2), s, h, q, p); return JS_UNDEFINED; }
@@ -845,9 +881,13 @@ static JSValue js_grain(JSContext *c, JSValueConst t, int n, JSValueConst *v) { 
     return JS_NewFloat64(c, (double)s); }
 static JSValue js_base64(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // base64(text) -> ArrayBuffer
     size_t l, k = 0; const char *s = JS_ToCStringLen(c, &l, v[0]); if (!s) return JS_EXCEPTION; static int8_t tab[256]; if (!tab['A']) { memset(tab, -1, 256); const char *a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; for (int i = 0; i < 64; i++) tab[(uint8_t)a[i]] = i; } uint8_t *o = malloc(l / 4 * 3 + 4); uint32_t w = 0; int b = 0; for (size_t i = 0; i < l; i++) { int x = tab[(uint8_t)s[i]]; if (x < 0) continue; w = w << 6 | x; if ((b += 6) >= 8) { b -= 8; o[k++] = w >> b; } } JS_FreeCString(c, s); JSValue r = JS_NewArrayBufferCopy(c, o, k); free(o); return r; }
-typedef struct { const int32_t *nodes; const uint16_t *sky, *anim; size_t sky_n, anim_n, count; uint16_t *values; uint32_t *marks, epoch; double time; size_t phase; } Sky;
+typedef struct { const int32_t *nodes; const uint16_t *sky, *anim; size_t sky_n, anim_n, count; uint16_t *values; uint32_t *marks, epoch; double time; size_t phase; int32_t ob[64]; double ov[64]; uint8_t oh[64]; } Sky;
+// a scrolling layer's offset this frame, kept per speed in a small direct-mapped table (a sky has dozens of speeds and thousands of
+// pixels), the remainder taken in whole numbers when the quotient is one (it is: trunc), else by fmod: the same sum either way
+static double sky_off(Sky *k, int32_t b) { unsigned h = (unsigned)b & 63; if (k->oh[h] && k->ob[h] == b) return k->ov[h];
+    double q = trunc(k->time * 16 / ((double)b + 110)), v = fabs(q) < 9e15 ? (double)((int64_t)q % 320) : fmod(q, 320); k->oh[h] = 1; k->ob[h] = b; k->ov[h] = v; return v; }
 static uint32_t sky_color(Sky *k, int32_t i) { if (i < 0) return (uint32_t)(-(int64_t)i - 1); if ((size_t)i >= k->count) return 0; if (k->marks[i] == k->epoch) return k->values[i]; const int32_t *q = k->nodes + (size_t)i * 3; int32_t a = q[1], b = q[2]; uint32_t r;
-    if (q[0] == 4) { size_t at = k->phase + a; r = at < k->anim_n ? k->anim[at] : 0; } else if (q[0] == 0) { double at = a + fmod(trunc(k->time * 16 / ((double)b + 110)), 320); r = at >= 0 && at < k->sky_n ? k->sky[(size_t)at] : 0; } else if (q[0] == 2) r = (((sky_color(k, a) + 0x421) & 0x7BDE) + (sky_color(k, b) & 0x7BDE)) >> 1; else r = (sky_color(k, a) >> 1 & 0x3DEF) + (sky_color(k, b) >> 1 & 0x3DEF);
+    if (q[0] == 4) { size_t at = k->phase + a; r = at < k->anim_n ? k->anim[at] : 0; } else if (q[0] == 0) { double at = a + sky_off(k, b); r = at >= 0 && at < k->sky_n ? k->sky[(size_t)at] : 0; } else if (q[0] == 2) r = (((sky_color(k, a) + 0x421) & 0x7BDE) + (sky_color(k, b) & 0x7BDE)) >> 1; else r = (sky_color(k, a) >> 1 & 0x3DEF) + (sky_color(k, b) >> 1 & 0x3DEF);
     k->marks[i] = k->epoch; return k->values[i] = r; }
 static JSValue js_sky(JSContext *c, JSValueConst t, int n, JSValueConst *v) {   // sky(base, sky, nodes, spans, time, out, values, animated | null, period, marks, epoch): expressionRender
     size_t bl, sl, nl, pl, ol, vl, al = 0, ml; const uint8_t *base = bytes_of(c, v[0], &bl); Sky k = {.sky = (void *)bytes_of(c, v[1], &sl), .nodes = (void *)bytes_of(c, v[2], &nl)}; const int32_t *sp = (void *)bytes_of(c, v[3], &pl); k.time = NUM(4); uint16_t *out = (void *)bytes_of(c, v[5], &ol); k.values = (void *)bytes_of(c, v[6], &vl); if (JS_IsObject(v[7])) k.anim = (void *)bytes_of(c, v[7], &al); double per = NUM(8); k.marks = (void *)bytes_of(c, v[9], &ml); k.epoch = NUM(10); if (!base || !out || !sp || bl > ol) return JS_ThrowTypeError(c, "sky");
@@ -932,7 +972,7 @@ static const uint8_t *source(JSContext *c, JSValueConst o, int *w, int *h) {   /
     JSValue d = JS_GetPropertyStr(c, o, "data"), a = JS_GetPropertyStr(c, o, "width"), e = JS_GetPropertyStr(c, o, "height");
     *w = *h = 0; JS_ToInt32(c, w, a); JS_ToInt32(c, h, e); size_t len = 0; const uint8_t *s = JS_IsObject(d) ? bytes_of(c, d, &len) : NULL; JS_FreeValue(c, d);
     size_t need = 4L * *w * *h; if (!s || len < need) return NULL;
-    if (unpack_premul) { if (tmp_n < need) tmp = realloc(tmp, tmp_n = need); premultiply(tmp, s, need / 4); return tmp; } return s;
+    if (unpack_premul && !opaque_(s, need / 4)) { if (tmp_n < need) tmp = realloc(tmp, tmp_n = need); premultiply(tmp, s, need / 4); return tmp; } return s;   // opaque: as it is
 }
 // for gles.c (the WebGL canvases)
 uint8_t *gl_bytes(JSContext *c, JSValueConst v, size_t *len) { return bytes_of(c, v, len); }
@@ -1206,7 +1246,7 @@ static void game(void *arg) {
 #ifdef MEMTRACE
         , E("bigAllocs", js_big_allocs, 0)
 #endif
-        , E("hash", js_hash, 1), E("gcInfo", js_gc_info, 0), E("capture", js_capture, 2), E("shot", js_shot, 0), E("noise", js_noise, 1), E("bitmapBytes", js_bitmaps, 0), E("fill", js_fill, 11), E("blit", js_blit, 15), E("rgb555", js_rgb555, 2), E("alpha555", js_alpha555, 3), E("sprite", js_sprite, 15), E("stage2", js_stage2, 14), E("stage2Run", js_stage2_run, 0), E("skyTiles", js_sky_tiles, 3), E("skyRows", js_sky_rows, 7), E("project1", js_project1, 3), E("stage1", js_stage1, 9), E("stage1Run", js_stage1_run, 0), E("skyLayer", js_sky_layer, 7), E("skyPatch", js_sky_patch, 3), E("tint", js_tint, 2), E("cloud", js_cloud, 10), E("panorama", js_panorama, 5), E("overlay", js_overlay, 4), E("canyon", js_canyon, 5), E("canyonWide", js_canyon_wide, 8), E("springs", js_springs, 5), E("gc", js_gc, 0), E("skyPlan", js_sky_plan, 8), E("planDecode", js_plan_decode, 4), E("beamRow", js_beam_row, 5), E("box", js_box, 1), E("boxPixels", js_box_pixels, 6), E("used", js_used, 1), E("quadVerts", js_quad_verts, 14), E("quadRun", js_quad_run, 8), E("motion", js_motion, 3), E("shares", js_shares, 5), E("soundDecode", js_sound_decode, 2), E("soundPitch", js_sound_pitch, 3), E("soundPeek", js_sound_peek, 3), E("play", js_play, 9), E("gain", js_gain, 3), E("stop", js_stop, 1), E("ended", js_ended, 0), E("atime", js_atime, 0), E("voices", js_voices, 0), E("font", js_font, 1), E("glyphs", js_text_shape, 6), E("ink", js_ink, 10), E("unmultiply", js_unmultiply, 2), E("mips", js_mips, 9), E("arc", js_arc, 6), E("arcBlocks", js_arc_blocks, 1), E("differ", js_differ, 2), E("shape", js_shape, 7), E("dashes", js_dashes, 18), E("polygon", js_polygon, 4), E("side", js_side, 8), E("picture", js_picture, 12), E("pictureAsync", js_picture_async, 10), E("inflateAsync", js_inflate_async, 5), E("stain", js_stain, 13), E("alpha", js_alpha, 1), E("feather", js_feather, 5), E("rle3", js_rle3, 3), E("weather2", js_weather2, 10), E("readAsync", js_read_async, 4), E("gunzipAsync", js_gunzip_async, 2), E("saveGz", js_save_gz, 3), E("ki1Rows", js_ki1_rows, 5), E("ki2Draw", js_ki2_draw, 5), E("workStats", js_work_stats, 0), E("cloudShift", js_cloud_shift, 4), E("tone", js_tone, 2), E("texture", js_texture, 4), E("backdrop", js_backdrop, 5), E("quad", js_quad, 13), E("quads", js_quads, 6), E("path", js_path, 9), E("pour", js_pour, 13), E("clip", js_clip, 8), E("layer", js_layer, 6), E("cut", js_cut, 6), E("fire", js_fire, 6), E("base64", js_base64, 1), E("grain", js_grain, 3), E("sky", js_sky, 11), E("blur", js_blur, 4), E("warp", js_warp, 13)};
+        , E("hash", js_hash, 1), E("scoreRows", js_score_rows, 7), E("skyMask", js_sky_mask, 5), E("gcInfo", js_gc_info, 0), E("capture", js_capture, 2), E("shot", js_shot, 0), E("noise", js_noise, 1), E("bitmapBytes", js_bitmaps, 0), E("fill", js_fill, 11), E("blit", js_blit, 15), E("rgb555", js_rgb555, 2), E("alpha555", js_alpha555, 3), E("sprite", js_sprite, 15), E("stage2", js_stage2, 14), E("stage2Run", js_stage2_run, 0), E("skyTiles", js_sky_tiles, 3), E("skyRows", js_sky_rows, 7), E("project1", js_project1, 3), E("stage1", js_stage1, 9), E("stage1Run", js_stage1_run, 0), E("skyLayer", js_sky_layer, 7), E("skyPatch", js_sky_patch, 3), E("tint", js_tint, 2), E("cloud", js_cloud, 10), E("panorama", js_panorama, 5), E("overlay", js_overlay, 4), E("canyon", js_canyon, 5), E("canyonWide", js_canyon_wide, 8), E("springs", js_springs, 5), E("gc", js_gc, 0), E("skyPlan", js_sky_plan, 8), E("planDecode", js_plan_decode, 4), E("beamRow", js_beam_row, 5), E("box", js_box, 1), E("boxPixels", js_box_pixels, 6), E("used", js_used, 1), E("quadVerts", js_quad_verts, 14), E("quadRun", js_quad_run, 8), E("motion", js_motion, 3), E("shares", js_shares, 5), E("soundDecode", js_sound_decode, 2), E("soundPitch", js_sound_pitch, 3), E("soundPeek", js_sound_peek, 3), E("play", js_play, 9), E("gain", js_gain, 3), E("stop", js_stop, 1), E("ended", js_ended, 0), E("atime", js_atime, 0), E("voices", js_voices, 0), E("font", js_font, 1), E("glyphs", js_text_shape, 6), E("ink", js_ink, 10), E("unmultiply", js_unmultiply, 2), E("mips", js_mips, 9), E("arc", js_arc, 6), E("arcBlocks", js_arc_blocks, 1), E("differ", js_differ, 2), E("shape", js_shape, 7), E("dashes", js_dashes, 18), E("polygon", js_polygon, 4), E("side", js_side, 8), E("picture", js_picture, 12), E("pictureAsync", js_picture_async, 10), E("inflateAsync", js_inflate_async, 5), E("stain", js_stain, 13), E("alpha", js_alpha, 1), E("feather", js_feather, 5), E("rle3", js_rle3, 3), E("weather2", js_weather2, 10), E("readAsync", js_read_async, 4), E("gunzipAsync", js_gunzip_async, 2), E("saveGz", js_save_gz, 3), E("ki1Rows", js_ki1_rows, 5), E("ki2Draw", js_ki2_draw, 5), E("workStats", js_work_stats, 0), E("cloudShift", js_cloud_shift, 4), E("tone", js_tone, 2), E("texture", js_texture, 4), E("backdrop", js_backdrop, 5), E("quad", js_quad, 13), E("quads", js_quads, 6), E("path", js_path, 9), E("pour", js_pour, 13), E("clip", js_clip, 8), E("layer", js_layer, 6), E("cut", js_cut, 6), E("fire", js_fire, 6), E("base64", js_base64, 1), E("grain", js_grain, 3), E("sky", js_sky, 11), E("blur", js_blur, 4), E("warp", js_warp, 13)};
     JS_SetPropertyFunctionList(c, x, fns, sizeof fns / sizeof *fns);
 #ifdef __SWITCH__
     // Mesa's options, before its first context (a Mesa with a shader cache, such as the Switch Mesa 26 SDK, keeps the
@@ -1335,6 +1375,7 @@ int main(int argc, char **argv) {
     if (strstr(query, "&capture") || strstr(query, "&rec=")) { cap_v = cap_r0 = cap_a0 = real_ms(); cap_on = true; const char *q = strstr(query, "&capq="); if (q && atoi(q + 6) >= 50 && atoi(q + 6) <= 100) cap_q = atoi(q + 6); audio_lockstep(); }   // recording
     bool early = strstr(query, "bgearly"); if (early) qpre_start();   // the read-aheads: else once the shaders are read (the SD card serves one reader at a time)
     { char a[300]; full(a, sizeof a, "native/update/apply.txt"); remove(a); }   // one left by a run that never got to its exit: not applied now
+    gfx_tall_tiles = strstr(query, "&tiles16");
     char p[300]; full(p, sizeof p, "native/log.txt"); logf_ = fopen(p, "w"); log_start(); gfx_init(W, H); say("start: graphics %.0f ms", now_ms() - t_main); if (!early) qpre_start(); audio_init(); pak_open(); say("start: sound and packs %.0f ms", now_ms() - t_main);
     { const char *q = strstr(query, "&rec="); if (q) { char nm[64]; snprintf(nm, sizeof nm, "%.*s", (int)strcspn(q + 5, "&"), q + 5); cap_start(nm); } }
 #ifdef __SWITCH__
