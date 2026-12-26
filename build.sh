@@ -6,9 +6,16 @@ B=$DEVKITPRO/devkitA64/bin; PATH=$DEVKITPRO/tools/bin:$PATH; A="${GPU_TRACE:+-DG
 mkdir -p out/nx out/romfs
 [ out/romfs/sprite_frag.dksh -nt shaders/sprite.frag ] || uam -s frag -o out/romfs/sprite_frag.dksh shaders/sprite.frag
 [ out/romfs/sprite_vert.dksh -nt shaders/sprite.vert ] || uam -s vert -o out/romfs/sprite_vert.dksh shaders/sprite.vert
-# the arcade programs in C (arcgen.js, from this machine's data build: a personal build)
-K=../../pc/ki-ultimate; for g in ki1 ki2; do [ out/arc_$g.c -nt arcgen.js ] && [ out/arc_$g.c -nt $K/js/engine/gen/$g.js ] && [ out/arc_$g.c -nt $K/js/engine/gen/ai-$g.js ] || node arcgen.js $g $K out/arc_$g.c
-  [ out/nx/arc_$g.o -nt out/arc_$g.c ] && [ out/nx/arc_$g.o -nt arc.h ] || $B/aarch64-none-elf-gcc $A -O2 -w -fno-strict-aliasing -D__SWITCH__ -I. -c out/arc_$g.c -o out/nx/arc_$g.o & done; wait
+# The arcade programs are not in the NRO (it holds nothing made from the ROMs): each is a module of its own, native/arc_kiN.bin,
+# made from the player's own files by the installer page, or here for a personal build: arcgen.js (from this machine's data
+# build) -> C -> clang + ld.lld (AArch64, as the installer's compiler) -> arcmod.js -> out/arc_kiN.bin. ARCMOD=0: not made.
+# CLANG / LLD: the compilers (by default clang and ld.lld on the PATH); ARCFLAGS must stay as the installer's (installer/lib/arcbuild.js)
+ARCFLAGS="--target=aarch64-none-elf -mcpu=cortex-a57 -O2 -fPIC -ffp-contract=off -fno-math-errno -fno-strict-aliasing -ffreestanding -DARC_MODULE -w"
+K=../../pc/ki-ultimate; rm -f out/nx/arc_ki1.o out/nx/arc_ki2.o
+if [ "$ARCMOD" != 0 ]; then mkdir -p out/mod; for g in ki1 ki2; do (
+  [ out/arc_$g.c -nt arcgen.js ] && [ out/arc_$g.c -nt $K/js/engine/gen/$g.js ] && [ out/arc_$g.c -nt $K/js/engine/gen/ai-$g.js ] || node arcgen.js $g $K out/arc_$g.c
+  [ out/arc_$g.bin -nt out/arc_$g.c ] && [ out/arc_$g.bin -nt arc.h ] && [ out/arc_$g.bin -nt arcmod.js ] || { ${CLANG:-clang} $ARCFLAGS -I. -c out/arc_$g.c -o out/mod/arc_$g.o &&
+    ${LLD:-ld.lld} -shared --hash-style=sysv -z norelro -z max-page-size=4096 -o out/mod/arc_$g.so out/mod/arc_$g.o && node arcmod.js out/mod/arc_$g.so $g out/arc_$g.bin; } ) & done; fi
 for f in host.c audio.c mips.c arc.c net.c crypto.c gles.c gfx_deko.c third/quickjs/quickjs.c third/quickjs/dtoa.c third/quickjs/libregexp.c third/quickjs/libunicode.c; do o=out/nx/$(basename $f .c).o
   [ $o -nt $f ] && [ $o -nt gfx.h ] && [ $o -nt audio.h ] && [ $o -nt mips.h ] && [ $o -nt arc.h ] && [ $o -nt paint.h ] && [ $o -nt stage.h ] && [ $o -nt net.h ] && [ $o -nt crypto.h ] && [ $o -nt gles.h ] || $B/aarch64-none-elf-gcc $A -O3 -ffp-contract=off -w -Werror=implicit-function-declaration -Werror=incompatible-pointer-types -ffunction-sections -D__SWITCH__ -D_GNU_SOURCE -DQUICKJS_NG_BUILD -Ithird/quickjs -I. -I$DEVKITPRO/libnx/include -I$DEVKITPRO/portlibs/switch/include -c $f -o $o; done
 # The WebGL scenes' OpenGL ES comes from a Switch Mesa 26 SDK (Gallium nvc0; Zink on NVK with &gldriver=zink), which keeps
@@ -27,5 +34,7 @@ $B/aarch64-none-elf-gcc -specs=$DEVKITPRO/libnx/switch.specs $A -Wl,--gc-section
 VER=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' $K/version.json | head -1); [ -n "$VER" ] || { echo "no version in $K/version.json"; exit 1; }
 nacptool --create "KI Ultimate NX" "Thorhax" "$VER" out/ki-port.nacp
 # the icon: the title screen's finished logo (256x256), made locally from a render of the game (not in git: game art)
-ICON=; [ -f art/icon.jpg ] && ICON=--icon=art/icon.jpg
+# NOICON=1: none (the release NRO: the installer page puts in one made from the player's own files)
+ICON=; [ -f art/icon.jpg ] && [ "$NOICON" != 1 ] && ICON=--icon=art/icon.jpg
 elf2nro out/ki-port.elf out/ki-port.nro $ICON --nacp=out/ki-port.nacp --romfsdir=out/romfs; ls -l out/ki-port.nro
+wait; [ "$ARCMOD" = 0 ] || for g in ki1 ki2; do [ out/arc_$g.bin -nt out/arc_$g.c ] && ls -l out/arc_$g.bin || { echo "the $g module was not made (clang and ld.lld for AArch64?)"; exit 1; }; done

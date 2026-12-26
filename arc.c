@@ -6,14 +6,59 @@
 #include <time.h>
 #include "quickjs.h"
 #include "arc.h"
+static double now_ms_(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
 
-extern const ArcBlock arc_ki1_blocks[], arc_ki2_blocks[]; extern const int arc_ki1_count, arc_ki2_count;
-extern const int arc_ki1_ai[], arc_ki2_ai[], arc_ki1_ai_count, arc_ki2_ai_count;   // the AI's blocks: index * 4 + (1 C, 2 script), after a 0
+// each program's blocks, its count, and the AI's blocks (index * 4 + (1 C, 2 script), after a 0) with their count
+static const ArcBlock *blocks_[3]; static const int *count_[3], *ai_[3], *ai_count_[3];
 static ArcFn *tables[3]; static int table_len[3];
+#ifdef __SWITCH__
+// The Switch: from native/arc_kiN.bin (arcmod.js), made from the player's own files, so the NRO holds nothing of the ROMs.
+// The image goes into memory the code may run from (libnx's JIT buffer: a writable view, then the executable one), its
+// addresses moved to where it is and its imports filled in. Without the file (or with one for another ARC_ABI) the
+// script runs the program, as it does where the blocks are not the game's (arc.js).
+#include <switch.h>
+void gl_say(const char *f, ...);
+static void *imports_[] = { (void *)arc_cb, (void *)arc_fail, (void *)memcpy, (void *)memset, (void *)memmove, (void *)fmod };   // arcmod.js IMPORTS
+static Jit jit_[3]; static int tried_[3];
+static int load_(int game) {
+    if (tried_[game]) return blocks_[game] != NULL; tried_[game] = 1;
+    char path[40]; snprintf(path, sizeof path, "native/arc_ki%d.bin", game); double t0 = now_ms_();
+    FILE *f = fopen(path, "rb"); if (!f) { gl_say("arc: no %s (made by the installer from your own files): the script runs the KI%d program", path, game); return 0; }
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET); uint8_t *b = n > 64 ? malloc(n) : NULL; size_t got = b ? fread(b, 1, n, f) : 0; fclose(f);
+    uint32_t h[12]; if (got != (size_t)n || !b) { free(b); gl_say("arc: %s could not be read", path); return 0; } memcpy(h, b + 4, sizeof h);
+    // h: version, abi, game, image size, stored, moves, imports, blocks, count, ai, ai count
+    uint64_t need = 64 + (uint64_t)h[4] + (uint64_t)h[5] * 4 + (uint64_t)h[6] * 8;
+    if (memcmp(b, "KIAM", 4) || h[0] != 1 || h[2] != (uint32_t)game || h[4] > h[3] || need != (uint64_t)n || h[7] + 8 > h[4] || h[8] + 4 > h[4] || h[9] + 4 > h[4] || h[10] + 4 > h[4]) {
+        free(b); gl_say("arc: %s is not a KI%d module this port can load", path, game); return 0; }
+    if (h[1] != ARC_ABI) { free(b); gl_say("arc: %s was made for another version of the port (ABI %u, this one %d): run the installer again", path, h[1], ARC_ABI); return 0; }
+    Result rc = jitCreate(&jit_[game], h[3]); if (R_FAILED(rc)) { free(b); gl_say("arc: no executable memory for %s (jitCreate 0x%x): the script runs the KI%d program", path, rc, game); return 0; }
+    uint8_t *rw = jitGetRwAddr(&jit_[game]); uintptr_t rx = (uintptr_t)jitGetRxAddr(&jit_[game]);
+    memcpy(rw, b + 64, h[4]); memset(rw + h[4], 0, h[3] - h[4]);
+    const uint8_t *mv = b + 64 + h[4], *im = mv + (size_t)h[5] * 4; int bad = 0;
+    for (uint32_t i = 0; i < h[5]; i++) { uint32_t o; memcpy(&o, mv + i * 4, 4); if (o + 8 > h[4]) { bad = 1; break; } uint64_t v; memcpy(&v, rw + o, 8); v += rx; memcpy(rw + o, &v, 8); }
+    for (uint32_t i = 0; i < h[6] && !bad; i++) { uint32_t o, id; memcpy(&o, im + i * 8, 4); memcpy(&id, im + i * 8 + 4, 4);
+        if (o + 8 > h[4] || id >= sizeof imports_ / sizeof *imports_) { bad = 1; break; } uint64_t v = (uint64_t)(uintptr_t)imports_[id]; memcpy(rw + o, &v, 8); }
+    free(b);
+    if (bad) { jitClose(&jit_[game]); gl_say("arc: %s is damaged", path); return 0; }
+    rc = jitTransitionToExecutable(&jit_[game]); if (R_FAILED(rc)) { jitClose(&jit_[game]); gl_say("arc: %s could not be made executable (0x%x)", path, rc); return 0; }
+    blocks_[game] = (const ArcBlock *)(rx + h[7]); count_[game] = (const int *)(rx + h[8]); ai_[game] = (const int *)(rx + h[9]); ai_count_[game] = (const int *)(rx + h[10]);
+    gl_say("arc: KI%d module loaded, %d blocks, %.1f MB, in %.0f ms", game, *count_[game], h[3] / 1048576.0, now_ms_() - t0); return 1;
+}
+// at exit (host.c main): hbmenu loads every program into the same process, and the heap pages a JIT buffer took stay
+// unreadable until it is closed, so the next program crashed where its heap reached them (deko3d's first texture)
+void arc_exit(void) { for (int g = 1; g <= 2; g++) if (blocks_[g]) { blocks_[g] = NULL; free(tables[g]); tables[g] = NULL; jitClose(&jit_[g]); } }
+#else
+// the PC test build: the blocks linked in (pc.sh)
+extern const ArcBlock arc_ki1_blocks[], arc_ki2_blocks[]; extern const int arc_ki1_count, arc_ki2_count;
+extern const int arc_ki1_ai[], arc_ki2_ai[], arc_ki1_ai_count, arc_ki2_ai_count;
+static int load_(int game) { blocks_[game] = game == 1 ? arc_ki1_blocks : arc_ki2_blocks; count_[game] = game == 1 ? &arc_ki1_count : &arc_ki2_count;
+    ai_[game] = game == 1 ? arc_ki1_ai : arc_ki2_ai; ai_count_[game] = game == 1 ? &arc_ki1_ai_count : &arc_ki2_ai_count; return 1; }
+void arc_exit(void) {}
+#endif
 enum { CODE1 = 0x33880, CODE2 = 0x2FC00 };
-static ArcFn *table(int game) {
-    if (!tables[game]) { const ArcBlock *l = game == 1 ? arc_ki1_blocks : arc_ki2_blocks; int n = game == 1 ? arc_ki1_count : arc_ki2_count, len = (game == 1 ? CODE1 : CODE2) >> 2;
-        tables[game] = calloc(len, sizeof(ArcFn)); table_len[game] = len; for (int i = 0; i < n; i++) tables[game][l[i].index] = l[i].fn; }
+static ArcFn *table(int game) {   // NULL: no blocks for this program
+    if (!tables[game]) { if (!load_(game)) return NULL; const ArcBlock *l = blocks_[game]; int n = *count_[game], len = (game == 1 ? CODE1 : CODE2) >> 2;
+        tables[game] = calloc(len, sizeof(ArcFn)); table_len[game] = len; for (int i = 0; i < n; i++) if (l[i].index >= 0 && l[i].index < len) tables[game][l[i].index] = l[i].fn; }
     return tables[game];
 }
 // state of one run: the script's arrays and the machine to call back
@@ -100,18 +145,18 @@ static int interp(Arc *X, uint32_t *pc_, uint32_t *npc_, ArcFn *T, uint32_t len,
     if (X->exit) { *pc_ = pc; *npc_ = npc; return 0; }
 out: *pc_ = pc; *npc_ = npc; return 1;
 }
-static double now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
 // arc(machine, board | null, game, arrays [ram, ram2, rl, rh, fb, cp0, hooks, st, ide, idebuf], pc, stop | null) -> pc
 // st[S_REASON]: 0 frame over / stop reached, 1 the script runs the step at pc, 2 the script interprets from pc (npc in st[S_NPC]), 3 too many
 // blocks, 4 too long, 5 a callback threw, 6.. syscall / break / bad instruction at pc. st[S_N]: blocks left.
 JSValue js_arc(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
-    int32_t game; JS_ToInt32(c, &game, v[2]); ArcFn *T = table(game); int len = table_len[game];
+    int32_t game; JS_ToInt32(c, &game, v[2]); if (game != 1 && game != 2) return JS_ThrowRangeError(c, "arc: game"); ArcFn *T = table(game); int len = table_len[game];
+    if (!T) return JS_ThrowInternalError(c, "arc: no blocks for KI%d", game);
     JSValueConst A = v[3]; JSValue e[10]; uint8_t *p[10]; for (int i = 0; i < 10; i++) { e[i] = JS_GetPropertyUint32(c, A, i); p[i] = bytes(c, e[i]); JS_FreeValue(c, e[i]); }   // (the machine keeps them)
     uint32_t pc, stop = 0; int until = !JS_IsNull(v[5]); { double d; JS_ToFloat64(c, &d, v[4]); pc = (uint32_t)(int64_t)d; if (until) { JS_ToFloat64(c, &d, v[5]); stop = (uint32_t)(int64_t)d; } }
     Host h = {c, v[0], JS_UNDEFINED, (int32_t *)p[2], (int32_t *)p[3], (double *)p[7]}; uint8_t *hooks = p[6];
     Arc X; memset(&X, 0, sizeof X); X.host = &h; X.ram = p[0]; X.ram2 = p[1]; X.fi = (int32_t *)p[4]; X.cp0 = (int32_t *)p[5]; X.ide = (int32_t *)p[8]; X.idebuf = p[9];
     X.cp0mode = (int)h.st[S_CP0MODE]; X.iomode = (int)h.st[S_IOMODE] && X.ide && X.idebuf; in_(&X);
-    uint32_t npc = 0; double left = h.st[S_N], maxms = h.st[S_MAXMS], t0 = now_ms(); int reason = 0; JSValue board = v[1]; uint32_t count = 0;
+    uint32_t npc = 0; double left = h.st[S_N], maxms = h.st[S_MAXMS], t0 = now_ms_(); int reason = 0; JSValue board = v[1]; uint32_t count = 0;
     for (;;) {
         if (until && pc == stop) { reason = 0; break; }
         uint32_t i = (pc - 0x88000000u) >> 2; ArcFn f = (pc - 0x88000000u) < (uint32_t)len * 4 ? T[i] : NULL;
@@ -127,7 +172,7 @@ JSValue js_arc(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
             if (!until) { int done = 0; if (!JS_IsNull(board)) { JSValue d = JS_GetPropertyStr(c, board, "frameDone"); done = JS_ToBool(c, d); JS_FreeValue(c, d); }
                 if (!done) { JSValue s = JS_GetPropertyStr(c, v[0], "stop"); done = JS_ToBool(c, s); JS_FreeValue(c, s); } if (done) { reason = 0; break; } } }
         if (left <= 0) { reason = 3; break; }
-        if (!(++count & 0xFFFF) && maxms > 0 && now_ms() - t0 > maxms) { reason = 4; break; }
+        if (!(++count & 0xFFFF) && maxms > 0 && now_ms_() - t0 > maxms) { reason = 4; break; }
     }
     out_(&X); h.st[S_N] = left; h.st[S_REASON] = reason; h.st[S_NPC] = (int32_t)npc; JS_FreeValue(c, h.cb);
     return JS_NewInt32(c, (int32_t)pc);
@@ -136,7 +181,8 @@ JSValue js_arc(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
 // opponent's program, 1 where its block is the C block, 2 where it has its own (the script runs it), 0 not in it
 JSValue js_arc_blocks(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
     int32_t game; JS_ToInt32(c, &game, v[0]); if (game != 1 && game != 2) return JS_UNDEFINED; ArcFn *T = table(game); int len = table_len[game];
-    if (n > 1 && JS_ToBool(c, v[1])) { const int *l = game == 1 ? arc_ki1_ai : arc_ki2_ai; int k = game == 1 ? arc_ki1_ai_count : arc_ki2_ai_count; uint8_t *b = calloc(len, 1);
+    if (!T) return JS_NULL;   // no blocks: arc.js leaves the program (and its AI) to the script
+    if (n > 1 && JS_ToBool(c, v[1])) { const int *l = ai_[game]; int k = *ai_count_[game]; uint8_t *b = calloc(len, 1);
         for (int i = 1; i <= k; i++) { int x = l[i], j = x >> 2; if (j >= 0 && j < len) b[j] = (x & 3) == 1 && T[j] ? 1 : 2; } JSValue r = JS_NewArrayBufferCopy(c, b, len); free(b); return r; }
     uint8_t *b = malloc(len); for (int i = 0; i < len; i++) b[i] = T[i] != NULL;
     if (n > 2 && JS_IsObject(v[2])) { int64_t tl = -1; JS_GetLength(c, v[2], &tl); bool ok = tl == len;   // arcBlocks(game, false, T): null unless the

@@ -3,13 +3,16 @@
 // The block starts are read from that file, so both have the same blocks; each block adds the same count to the cycle
 // counter and has the same instructions, with 64-bit registers in place of the script's two 32-bit halves. arc.c runs them.
 // The result is made from the player's own ROM data, like the game's file: it belongs in a personal build, never a release.
+// Node: node arcgen.js ki1|ki2 <ki-ultimate folder> <out.c>. Browser (the installer page): arcgen(game, rom, js, aiJs) -> C text.
 'use strict';
-const fs = require('fs'), path = require('path');
-const [G, KU, OUT] = process.argv.slice(2);
-const CFG = { ki1: { bin: 'kinst_l15d.bin', codeEnd: 0x33880 }, ki2: { bin: 'kinst2_l14.bin', codeEnd: 0x2FC00 } }[G];
+(function (root) {
+const CFGS = { ki1: { bin: 'kinst_l15d.bin', codeEnd: 0x33880 }, ki2: { bin: 'kinst2_l14.bin', codeEnd: 0x2FC00 } };
+// G: ki1 | ki2; img: the program (ki-arcade/out/<bin>); js, aiJs: js/engine/gen/<G>.js and ai-<G>.js (null if absent)
+function arcgen(G, img, js, aiJs, log = (...a) => console.log(...a)) {
+const CFG = CFGS[G];
 const BASE = 0x88000000 | 0;
-const img = fs.readFileSync(path.join(KU, '..', 'ki-arcade', 'out', CFG.bin));
-const W = (a) => img.readInt32LE(((a | 0) - BASE) >>> 0);
+const imgv = new DataView(img.buffer, img.byteOffset, img.byteLength);
+const W = (a) => imgv.getInt32(((a | 0) - BASE) >>> 0, true);
 const inCode = (a) => ((a - BASE) >>> 0) < CFG.codeEnd;
 const hex = (a) => '0x' + (a >>> 0).toString(16) + 'u';
 const S16 = (w) => (w << 16) >> 16;
@@ -25,7 +28,6 @@ const isBranch = (w) => {
   return false;
 };
 // block starts and cycle counts as the game's file has them
-const js = fs.readFileSync(path.join(KU, 'js', 'engine', 'gen', G + '.js'), 'utf8');
 const want = new Map();
 for (const m of js.matchAll(/^T\[(\d+)\] = function \(\) \{ X\.cyc \+= (\d+);/gm)) want.set(BASE + 4 * +m[1] | 0, +m[2]);
 const head = /const T = new Array\((\d+)\);/.exec(js), tail = /codeEnd: (\d+) \}/.exec(js);
@@ -175,12 +177,24 @@ for (const a0 of leaders) {
 if (bad) throw Error(bad + ' blocks have another length than in ' + G + '.js');
 out.push(`const ArcBlock arc_${G}_blocks[] = {` + leaders.map((a) => `{${((a - BASE) >>> 2)}, b${(a >>> 0).toString(16)}}`).join(',') + '};');
 out.push(`const int arc_${G}_count = ${leaders.length};`);
+out.push(`const int arc_${G}_abi = ARC_ABI;`);
 // The CPU opponent's AI (js/engine/gen/ai-kiN.js, the game's tools/build-native-arcade-ai.js): blocks copied line for line from
 // kiN.js, plus a few stubs of its own. A block whose line is the same as kiN.js's is the same as the C block here: 1, C runs it.
 // Its own stubs: 2, the script runs them. 0: not in the AI (reaching it stops the AI, as the script does).
-{ const aiFile = path.join(KU, 'js', 'engine', 'gen', 'ai-' + G + '.js'), lines = new Map([...js.matchAll(/^T\[(\d+)\] = .*$/gm)].map((m) => [+m[1], m[0]]));
-  const ai = fs.existsSync(aiFile) ? [...fs.readFileSync(aiFile, 'utf8').matchAll(/^T\[(\d+)\] = .*$/gm)].map((m) => [+m[1], lines.get(+m[1]) === m[0] ? 1 : 2]) : [];
+{ const lines = new Map([...js.matchAll(/^T\[(\d+)\] = .*$/gm)].map((m) => [+m[1], m[0]]));
+  const ai = aiJs ? [...aiJs.matchAll(/^T\[(\d+)\] = .*$/gm)].map((m) => [+m[1], lines.get(+m[1]) === m[0] ? 1 : 2]) : [];
   out.push(`const int arc_${G}_ai[] = {0` + ai.map(([i, k]) => `,${i * 4 + k}`).join('') + `};`, `const int arc_${G}_ai_count = ${ai.length};`);
-  console.log(G, 'AI:', ai.filter((x) => x[1] === 1).length, 'blocks in C,', ai.filter((x) => x[1] === 2).length, 'its own (script)'); }
-fs.writeFileSync(OUT, out.join('\n') + '\n');
-console.log(G, leaders.length, 'blocks ->', OUT, fs.statSync(OUT).size, 'bytes');
+  log(G, 'AI:', ai.filter((x) => x[1] === 1).length, 'blocks in C,', ai.filter((x) => x[1] === 2).length, 'its own (script)'); }
+return { c: out.join('\n') + '\n', blocks: leaders.length };
+}
+arcgen.CFG = CFGS;
+root.arcgen = arcgen;
+if (typeof module === 'object' && module.exports) module.exports = { arcgen, CFG: CFGS };
+if (typeof require === 'function' && typeof module === 'object' && require.main === module) {
+  const fs = require('fs'), path = require('path'), [G, KU, OUT] = process.argv.slice(2);
+  if (!CFGS[G] || !KU || !OUT) { console.error('node arcgen.js ki1|ki2 <ki-ultimate folder> <out.c>'); process.exit(1); }
+  const gen = (f) => path.join(KU, 'js', 'engine', 'gen', f), ai = gen('ai-' + G + '.js');
+  const r = arcgen(G, fs.readFileSync(path.join(KU, '..', 'ki-arcade', 'out', CFGS[G].bin)), fs.readFileSync(gen(G + '.js'), 'utf8'), fs.existsSync(ai) ? fs.readFileSync(ai, 'utf8') : null);
+  fs.writeFileSync(OUT, r.c); console.log(G, r.blocks, 'blocks ->', OUT, r.c.length, 'bytes');
+}
+})(typeof globalThis !== 'undefined' ? globalThis : this);

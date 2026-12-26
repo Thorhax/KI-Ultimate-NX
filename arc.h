@@ -1,9 +1,28 @@
 // arc.h: what the translated arcade blocks (arcgen.js -> out/arc_ki1.c, arc_ki2.c) need: the machine, its memory and the
 // instructions the game's js/engine/cpu.js does in helpers. Each does what the helper of the same name there does.
+// On the Switch the blocks are not in the NRO: they are made from the player's own files (the installer, or build.sh for a
+// personal build) as a module of their own, native/arc_kiN.bin, which arc.c loads (ARC_MODULE: compiled with no C library
+// headers, as the installer's compiler has none; the few library calls left go to the NRO's, through arc.c's import table).
+// ARC_ABI: what the loader and a module must agree on (this machine and these helpers); a module of another is not loaded.
 #pragma once
+#define ARC_ABI 1
+#ifdef ARC_MODULE
+typedef __INT8_TYPE__ int8_t; typedef __UINT8_TYPE__ uint8_t; typedef __INT16_TYPE__ int16_t; typedef __UINT16_TYPE__ uint16_t;
+typedef __INT32_TYPE__ int32_t; typedef __UINT32_TYPE__ uint32_t; typedef __INT64_TYPE__ int64_t; typedef __UINT64_TYPE__ uint64_t;
+#define NULL ((void *)0)
+#define memcpy __builtin_memcpy
+#define floor __builtin_floor
+#define ceil __builtin_ceil
+#define trunc __builtin_trunc
+#define fabs __builtin_fabs
+#define sqrt __builtin_sqrt
+#define fmod __builtin_fmod
+#define isnan __builtin_isnan
+#else
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
+#endif
 
 typedef struct Arc {
     int64_t r[32], hi, lo, cyc; uint32_t fcsr;

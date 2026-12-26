@@ -20,7 +20,7 @@
 #include "net.h"
 #include "crypto.h"
 #include "gles.h"
-JSValue js_arc(JSContext *c, JSValueConst t, int n, JSValueConst *v); JSValue js_big_allocs(JSContext *c, JSValueConst t, int n, JSValueConst *v); JSValue js_arc_blocks(JSContext *c, JSValueConst t, int n, JSValueConst *v);
+void arc_exit(void); JSValue js_arc(JSContext *c, JSValueConst t, int n, JSValueConst *v); JSValue js_big_allocs(JSContext *c, JSValueConst t, int n, JSValueConst *v); JSValue js_arc_blocks(JSContext *c, JSValueConst t, int n, JSValueConst *v);
 #include "paint.h"
 #include "stage.h"
 #define STB_TRUETYPE_IMPLEMENTATION
@@ -1312,6 +1312,7 @@ int main(int argc, char **argv) {
 #endif
     net_exit();   // the network's threads too (closed and joined)
     gles_exit();   // the WebGL canvases' GL (Mesa's threads joined)
+    arc_exit();   // the arcade modules' executable memory given back (arc.c)
     audio_exit(); gfx_exit(); log_stop(); if (logf_) fclose(logf_);
 #ifdef __SWITCH__
     socketExit();
