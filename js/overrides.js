@@ -136,15 +136,19 @@ A.render = function (bg) {
 // updateTexture of that canvas, each frame) makes that canvas an alias of the WebGL picture (env.js drawImage), and the
 // game's texture of it is filled from the WebGL picture at the size it was drawn (960 x 720 there): one read and one upload a
 // frame instead of a read, a scale to 1440 x 1080, a 2D copy and an upload of that. ?noalias: as before
-if (globalThis.KIGL && !/noalias/.test(nx.query)) { const P = KIGL.prototype, texture = P.texture, update = P.updateTexture;
+// The same for a WebGL canvas made a texture itself (Santa Jago's 3D sweets, 960 x 540 each frame they fly): its read picture
+// (premultiplied, as the game's textures are) goes up as it is, not made straight for the canvas and premultiplied again
+// (Switch: ~11 ms a frame with sweets out). ?webgltexold: as before
+if (globalThis.KIGL && !/noalias/.test(nx.query)) { const P = KIGL.prototype, texture = P.texture, update = P.updateTexture, direct = !/webgltexold/.test(nx.query);
+  const src_ = (src) => src?.alias_ || (direct && src?.webgl_) || null;
   const fill = (g, t, x) => { x.grab_(true); g.bindTexture(g.TEXTURE_2D, t.t);
     if (t.aw_ !== x.fw_ || t.ah_ !== x.fh_) { g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, x.fw_, x.fh_, 0, g.RGBA, g.UNSIGNED_BYTE, null); t.aw_ = x.fw_; t.ah_ = x.fh_; }
-    g.texSubImage2D(g.TEXTURE_2D, 0, 0, 0, x.fw_, x.fh_, g.RGBA, g.UNSIGNED_BYTE, x.buf_); };
-  P.texture = function (src, o) { const x = src?.alias_; if (!x || x.lost_) return texture.call(this, src, o); const g = this.gl, t = { t: g.createTexture(), w: src.width, h: src.height };
+    g.pixelStorei(g.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false); g.texSubImage2D(g.TEXTURE_2D, 0, 0, 0, x.fw_, x.fh_, g.RGBA, g.UNSIGNED_BYTE, x.buf_); g.pixelStorei(g.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true); };
+  P.texture = function (src, o) { const x = src_(src); if (!x || x.lost_) return texture.call(this, src, o); const g = this.gl, t = { t: g.createTexture(), w: src.width, h: src.height };
     fill(g, t, x); g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MIN_FILTER, g.LINEAR); g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MAG_FILTER, g.LINEAR);
     g.texParameteri(g.TEXTURE_2D, g.TEXTURE_WRAP_S, g.CLAMP_TO_EDGE); g.texParameteri(g.TEXTURE_2D, g.TEXTURE_WRAP_T, g.CLAMP_TO_EDGE); return t; };
   // a texture last filled from an alias and now from a plain canvas is made again at the canvas's size
-  P.updateTexture = function (t, src, o = {}) { const x = src?.alias_; if (x && !x.lost_) { this.flush(); fill(this.gl, t, x); return; }
+  P.updateTexture = function (t, src, o = {}) { const x = src_(src); if (x && !x.lost_) { this.flush(); fill(this.gl, t, x); return; }
     if (!t?.aw_) return update.call(this, t, src, o); this.flush(); const g = this.gl; t.aw_ = t.ah_ = 0; g.bindTexture(g.TEXTURE_2D, t.t); g.pixelStorei(g.UNPACK_PREMULTIPLY_ALPHA_WEBGL, !o.premultiplied);
     g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, g.RGBA, g.UNSIGNED_BYTE, src); g.pixelStorei(g.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true); }; }
 })();

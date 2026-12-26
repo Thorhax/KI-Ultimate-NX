@@ -96,8 +96,10 @@ The game's custom packs work as on the PC: each folder of `switch/ki-ultimate/Cu
 music), listed when the game starts. Copy the folders from the PC game's `Custom Characters and Stages` folder as they
 are. The Santa Jago add-on is a Windows installer that builds its pack from your own Killer Instinct (2013) install: run
 it on the PC, then copy its `Santa Jago` folder. Its sweets are a 3D effect (three.js, `Request` / `Headers` in
-`js/env.js` for its model loader). Stages whose picture is a 3D model show their preview picture, as fights here keep
-2D stages.
+`js/env.js` for its model loader). Their picture, a 960 x 540 WebGL canvas made a texture each frame they fly, goes up as
+the GL read gives it (premultiplied, as the game's textures are), not drawn into a 2D canvas and premultiplied again
+(`?webgltexold`: as before): Switch, 11 to 7 ms a frame with sweets out (the Mesa 26 build: 7.5 to 3.7 ms). Stages whose
+picture is a 3D model show their preview picture, as fights here keep 2D stages.
 
 ## Build
 - Switch: `sh build.sh` (devkitA64, libnx, deko3d; set `DEVKITPRO`) -> `out/ki-port.nro`
