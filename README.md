@@ -16,7 +16,13 @@ generates `out/arc_ki1.c` / `out/arc_ki2.c` from your own data build, so the NRO
   the page. Fights keep their 2D stage pictures (`?stage3d`: the 3D stages too; `?nowebgl`: no WebGL at all). Mesa
   holds a context's commands until a flush, so a flush goes every 16 draws (`&glflush=K`, 0: none) and the GPU works
   while three.js issues the rest: the Arcade Ladders closet on the Switch 13.5 to 15.6 fps (its picture's read waited
-  16-18 ms for the GPU, now ~8). Its opening (~3.6 s in two frames) is mostly Mesa compiling ~20 programs in place
+  16-18 ms for the GPU, now ~8). Its opening (~3.6 s in two frames) is mostly Mesa compiling ~20 programs in place, and
+  the toolchain's Mesa 20.1 keeps none between sessions. Built with a Switch Mesa 26 SDK (`MESA_SDK`, see Build), the compiled
+  programs are kept in `native/glcache` (at most 128 MB; `&glcache0`: not kept). Switch, the opening's two frames: 3.6 s
+  before, 2.8 s the first time, 1.8 s once kept (958 + 387 ms on a second visit in one session); the closet's frames ~63 to
+  ~55 ms; fights the same. `&gldriver=zink`: Zink on NVK (no faster here); `&glthread=1`: Mesa's GL thread (no change). The
+  contexts are let go on the game's thread as it ends: one still current on a thread that has ended cannot be destroyed, and
+  with Mesa 26 its GPU session stayed open after the port quit from the closet, so the homebrew menu crashed as it started again
 - `stage.h`, `paint.h`, `arc.c`, `arc.h`, `mips.c` - C speed-ups (stages, page painter, arcade CPU)
 - `arcgen.js` - turns the game's generated arcade program into C
 - `js/` - boot patches, browser stand-in, touch screen as the mouse (`touch.js`), check modes (`?stagecheck`, `?laycheck`
@@ -103,6 +109,9 @@ picture is a 3D model show their preview picture, as fights here keep 2D stages.
 
 ## Build
 - Switch: `sh build.sh` (devkitA64, libnx, deko3d; set `DEVKITPRO`) -> `out/ki-port.nro`
+- Switch with Mesa 26: `MESA_SDK=<the SDK's portlibs/switch folder> sh build.sh`: the WebGL scenes' OpenGL ES from a Switch
+  Mesa 26 SDK (Gallium nvc0; Zink on NVK) in place of the toolchain's Mesa 20.1, with the shader cache above. The NRO is
+  ~25 MB in place of ~12. `elf_stubs.c` stands in for libelf, which only the SDK's Vulkan driver's CUDA module loader uses
 - PC test build: `sh pc.sh "<query>" <frames> <timeout>`
 
 ## Personal options
@@ -114,7 +123,9 @@ rift results are sent. Public builds have normal progression.
 QuickJS-ng (MIT), stb (public domain / MIT), dr_libs (public domain / MIT-0), libwebp (BSD-3-Clause), libopus
 (BSD-3-Clause); in the Switch build also libnx (ISC), deko3d (zlib), Mesa (MIT; EGL / OpenGL ES with its nouveau
 driver and libdrm_nouveau), mbedTLS (Apache-2.0), libjpeg-turbo (BSD-3-Clause / IJG, recording mode) and zlib (zlib);
-in the PC test build OpenSSL (Apache-2.0) and the system's EGL / OpenGL ES.
+in the Mesa 26 build Mesa 26 (MIT) with its util libraries, BLAKE3 (CC0 / Apache-2.0), Expat (MIT) and Zstandard
+(BSD-3-Clause) in place of Mesa 20.1 and libdrm_nouveau; in the PC test build OpenSSL (Apache-2.0) and the system's EGL /
+OpenGL ES.
 
 Sound files the port reads: WAV, Ogg Vorbis, Ogg Opus, WebM Opus, FLAC and MP3. Not read: AAC (.m4a) and video
 (the game's two video stages are not in its data; a video stage made in the Stage Editor does not load).

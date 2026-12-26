@@ -11,7 +11,17 @@ K=../../pc/ki-ultimate; for g in ki1 ki2; do [ out/arc_$g.c -nt arcgen.js ] && [
   [ out/nx/arc_$g.o -nt out/arc_$g.c ] && [ out/nx/arc_$g.o -nt arc.h ] || $B/aarch64-none-elf-gcc $A -O2 -w -fno-strict-aliasing -D__SWITCH__ -I. -c out/arc_$g.c -o out/nx/arc_$g.o & done; wait
 for f in host.c audio.c mips.c arc.c net.c crypto.c gles.c gfx_deko.c third/quickjs/quickjs.c third/quickjs/dtoa.c third/quickjs/libregexp.c third/quickjs/libunicode.c; do o=out/nx/$(basename $f .c).o
   [ $o -nt $f ] && [ $o -nt gfx.h ] && [ $o -nt audio.h ] && [ $o -nt mips.h ] && [ $o -nt arc.h ] && [ $o -nt paint.h ] && [ $o -nt stage.h ] && [ $o -nt net.h ] && [ $o -nt crypto.h ] && [ $o -nt gles.h ] || $B/aarch64-none-elf-gcc $A -O3 -ffp-contract=off -w -Werror=implicit-function-declaration -Werror=incompatible-pointer-types -ffunction-sections -D__SWITCH__ -D_GNU_SOURCE -DQUICKJS_NG_BUILD -Ithird/quickjs -I. -I$DEVKITPRO/libnx/include -I$DEVKITPRO/portlibs/switch/include -c $f -o $o; done
-$B/aarch64-none-elf-gcc -specs=$DEVKITPRO/libnx/switch.specs $A -Wl,--gc-sections out/nx/*.o -L$DEVKITPRO/libnx/lib -L$DEVKITPRO/portlibs/switch/lib -ldeko3d${DK_DEBUG:+d} -lmbedcrypto -lwebp -lopus -lturbojpeg -lEGL -lGLESv2 -lglapi -ldrm_nouveau -lz -lstdc++ -lnx -lm -o out/ki-port.elf
+# MESA_SDK=<the portlibs/switch folder of a Switch Mesa 26 SDK>: the WebGL scenes' OpenGL ES from it (Gallium nvc0; Zink on NVK
+# with &gldriver=zink), which keeps compiled shaders in native/glcache between sessions, in place of the toolchain's Mesa 20.1 and
+# libdrm_nouveau. elf_stubs.c stands in for libelf, which only its Vulkan driver's CUDA module loader would use
+OBJ="out/nx/*.o"; GL="-lEGL -lGLESv2 -lglapi -ldrm_nouveau -lz -lstdc++ -lnx -lm"; ML=
+if [ -n "$MESA_SDK" ]; then M=$MESA_SDK; [ -f $M/include/EGL/egl.h ] && [ -f $M/lib/libEGL.a ] || { echo "MESA_SDK: no include/EGL/egl.h or lib/libEGL.a in $M"; exit 1; }; mkdir -p out/nx26
+  [ out/nx26/gles.o -nt gles.c ] && [ out/nx26/gles.o -nt gles.h ] && [ out/nx26/gles.o -nt $M/lib/libEGL.a ] || $B/aarch64-none-elf-gcc $A -O3 -ffp-contract=off -w -Werror=implicit-function-declaration -ffunction-sections -D__SWITCH__ -D_GNU_SOURCE -DQUICKJS_NG_BUILD -Ithird/quickjs -I$M/include -I. -I$DEVKITPRO/libnx/include -I$DEVKITPRO/portlibs/switch/include -c gles.c -o out/nx26/gles.o
+  [ out/nx26/elf_stubs.o -nt elf_stubs.c ] || $B/aarch64-none-elf-gcc $A -O2 -c elf_stubs.c -o out/nx26/elf_stubs.o
+  [ out/nx26/libvulkan.a -nt $M/lib/libvulkan.a ] || { cp $M/lib/libvulkan.a out/nx26/libvulkan.a; $B/aarch64-none-elf-ranlib out/nx26/libvulkan.a; }
+  OBJ="$(ls out/nx/*.o | grep -v '/gles\.o$') out/nx26/gles.o out/nx26/elf_stubs.o"; ML="-L$M/lib"
+  GL="-Wl,--start-group -lEGL -lGLESv2 -lglapi -lmesa_util -lmesa_util_c11 -lmesa_util_simd -lblake3 -lxmlconfig out/nx26/libvulkan.a -lexpat -lzstd -lz -lstdc++ -lnx -lm -Wl,--end-group -pthread -Wl,--allow-multiple-definition -Wl,--no-relax"; fi
+$B/aarch64-none-elf-gcc -specs=$DEVKITPRO/libnx/switch.specs $A -Wl,--gc-sections $OBJ -L$DEVKITPRO/libnx/lib $ML -L$DEVKITPRO/portlibs/switch/lib -ldeko3d${DK_DEBUG:+d} -lmbedcrypto -lwebp -lopus -lturbojpeg $GL -o out/ki-port.elf
 # the homebrew menu: KI Ultimate NX by Thorhax, version = the game release it runs (its version.json)
 VER=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' $K/version.json | head -1); [ -n "$VER" ] || { echo "no version in $K/version.json"; exit 1; }
 nacptool --create "KI Ultimate NX" "Thorhax" "$VER" out/ki-port.nacp
