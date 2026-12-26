@@ -4,8 +4,9 @@ A native Switch homebrew port of [KI Ultimate](https://github.com/BranchUnknown/
 JavaScript runs on QuickJS-ng, a small browser stand-in (`js/env.js`, `js/page.js`, `js/paint.js`) lays out and draws
 its pages, and deko3d draws at 720p. Hot loops (software stages, Direct Stream art, the KI1/KI2 arcade CPU) are in C.
 
-**Not included:** game data, built packs and anything made from the arcade ROMs. `out/` is ignored: `build.sh`
-generates `out/arc_ki1.c` / `out/arc_ki2.c` from your own data build, so the NRO it makes is for personal use only.
+**Not included:** game data, built packs and anything made from the arcade ROMs. `out/` is ignored. The NRO holds no
+arcade code: the KI1 and KI2 programs in C are separate modules (`native/arc_ki1.bin`, `native/arc_ki2.bin`) that
+`build.sh` makes from your own data build, and that the installer (`installer/`) makes in the player's browser.
 
 ## Layout
 - `host.c` - QuickJS host, packs, compiled-script cache (`native/qbc.bin`), timing, input, sound glue
@@ -32,6 +33,23 @@ generates `out/arc_ki1.c` / `out/arc_ki2.c` from your own data build, so the NRO
   closet, one session: the read 13.4 to ~4.5 ms, three.js 32.7 to 28.9 ms, 17.2 to 23 fps
 - `stage.h`, `paint.h`, `arc.c`, `arc.h`, `mips.c` - C speed-ups (stages, page painter, arcade CPU)
 - `arcgen.js` - turns the game's generated arcade program into C
+- `arcmod.js` - turns that C, compiled and linked as a shared object (`-DARC_MODULE`: no libc, no writable globals), into
+  an arcade module: its image, the places that take its load address, and the two host functions it calls (`arc_cb`,
+  `arc_fail`). `arc.c` loads a module into JIT memory (libnx `jit`: written through its writable view, then made
+  executable), and gives it back when the port quits: hbloader runs the next NRO in the same process, and memory still held
+  as code crashed it. No module, or one made for another `ARC_ABI`: the game's script runs that program (about 100 times
+  slower). Switch, against the programs linked in: KI2 load 60 ms, 5.65 against 5.24 ms a frame (Clang against GCC), KI1
+  4.19 against 4.20 ms, 0 differences in `?arccheck`; a seeded fight 59.1 against 59.2 fps, the same end state
+- `installer/` - the installer page: the complete Switch package as one zip, made in the player's browser (Chrome / Edge)
+  from their own KI Ultimate install: `game.pak` and `arcade.pak` packed as `pack.py` does, the KI2 skies as `sky.py` does,
+  the arcade modules compiled with Clang and LLD built for WebAssembly (WASI, AArch64 only: `build-clang-wasm.sh`;
+  `lib/wasi.js` runs them in workers), the
+  icon drawn from the game's title logo, plus the port's release files (`make_release.py`: the NRO built with
+  `NOICON=1 ARCMOD=0`, the port's scripts and art, Mesa's shader cache made on a console with that NRO). Nothing is
+  uploaded. `node installer/test/build-node.mjs <KI Ultimate folder> <out.zip>` runs the same build in Node, and
+  `installer/test/serve.mjs` with `test/browser.html` in a browser without the folder picker. Checked: `game.pak`,
+  `arcade.pak` and the disk images byte for byte the same as `pack.py`'s, the skies the same once unpacked, the
+  modules the same as `build.sh`'s; on the Switch the installer's NRO, modules and skies in fights and the closet
 - `js/` - boot patches, browser stand-in, touch screen as the mouse (`touch.js`), check modes (`?stagecheck`, `?laycheck`
   (`&stylecold`: styles worked out from nothing too), `?arccheck`, `?dscheck`, `?shadercheck`); `&ftime=N` logs frames over N ms in parts
 - recording mode (for trailers and bug reports): `&rec=NAME` records from the start, `&capture` lets a script start it
@@ -125,8 +143,10 @@ the read and upload 2.74 to ~1.1 ms a frame with sweets out; Santa Jago on the S
 ## Build
 - Switch: `sh build.sh` (devkitA64, libnx, deko3d; set `DEVKITPRO`) -> `out/ki-port.nro`. The WebGL scenes' OpenGL ES comes
   from a Switch Mesa 26 SDK (Gallium nvc0; Zink on NVK), with the shader cache above: `MESA_SDK=<the SDK's portlibs/switch
-  folder>`, by default `./mesa26` (a folder or link; ignored by git). The NRO is ~25 MB. `elf_stubs.c` stands in for libelf,
-  which only the SDK's Vulkan driver's CUDA module loader uses
+  folder>`, by default `./mesa26` (a folder or link; ignored by git). The NRO is ~21 MB. `elf_stubs.c` stands in for libelf,
+  which only the SDK's Vulkan driver's CUDA module loader uses. The arcade modules go to `out/arc_ki1.bin` / `out/arc_ki2.bin`
+  (Clang and LLD for AArch64, `CLANG=`, `LLD=`; copy them to `native/` on the SD); `ARCMOD=0`: not made. `NOICON=1`: an
+  NRO without the icon (the release one: the installer adds an icon drawn from the player's files)
 - Switch with the toolchain's Mesa 20.1 (no shader cache, ~12 MB): `MESA=20 sh build.sh`
 - PC test build: `sh pc.sh "<query>" <frames> <timeout>`
 
@@ -141,7 +161,8 @@ QuickJS-ng (MIT), stb (public domain / MIT), dr_libs (public domain / MIT-0), li
 driver and libdrm_nouveau), mbedTLS (Apache-2.0), libjpeg-turbo (BSD-3-Clause / IJG, recording mode) and zlib (zlib);
 in the Mesa 26 build Mesa 26 (MIT) with its util libraries, BLAKE3 (CC0 / Apache-2.0), Expat (MIT) and Zstandard
 (BSD-3-Clause) in place of Mesa 20.1 and libdrm_nouveau; in the PC test build OpenSSL (Apache-2.0) and the system's EGL /
-OpenGL ES.
+OpenGL ES. The installer page runs Clang and LLD from LLVM (Apache-2.0 WITH LLVM-exception) built for WebAssembly after
+YoWASP's build (ISC) with wasi-sdk (wasi-libc: MIT / Apache-2.0); see `installer/NOTICES.txt`.
 
 Sound files the port reads: WAV, Ogg Vorbis, Ogg Opus, WebM Opus, FLAC and MP3. Not read: AAC (.m4a) and video
 (the game's two video stages are not in its data; a video stage made in the Stage Editor does not load).

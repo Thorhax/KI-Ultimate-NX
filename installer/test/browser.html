@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>installer test</title></head>
+<body><pre id="log"></pre>
+<script type="module">
+// the installer's build in the browser against test/serve.mjs: the same lib/ code as the page, with the folder and the
+// zip over HTTP. ?stubarc: the arcade modules from ../out/ (no Clang); ?serial: one Clang at a time
+import { check, build } from '../lib/build.js';
+import { makeIcon } from '../lib/icon.js';
+import { arcPool, fetchBytes } from '../lib/arcpool.js';
+const q = new URLSearchParams(location.search), REL = new URL('../release/', location.href), el = document.getElementById('log');
+const send = (t) => { el.textContent += t + '\n'; return fetch('/log', { method: 'POST', body: String(t) }); };
+const cache = new Map(), enc = (p) => p.split('/').map(encodeURIComponent).join('/');
+const stat = async (p) => { if (!cache.has(p)) cache.set(p, await (await fetch('/src-stat?p=' + encodeURIComponent(p))).json()); return cache.get(p); };
+const src = {
+  list: async (p) => { const l = await (await fetch('/src-list?p=' + encodeURIComponent(p))).json(); for (const e of l) cache.set(p + '/' + e.name, { file: !e.dir, dir: e.dir, size: e.size }); return l; },
+  isFile: async (p) => (await stat(p)).file, isDir: async (p) => (await stat(p)).dir, size: async (p) => (await stat(p)).size,
+  bytes: (p) => fetchBytes('/src/' + enc(p)),
+  stream: async function* (p) { const r = await fetch('/src/' + enc(p)); const rd = r.body.getReader(); for (;;) { const { done, value } = await rd.read(); if (done) break; yield value; } },
+};
+const buf = new Uint8Array(16 << 20); let n = 0;
+const flush = async () => { if (n) { await fetch('/out', { method: 'POST', body: buf.slice(0, n) }); n = 0; } };
+const sink = { write: async (b) => { if (n + b.length > buf.length) await flush(); if (b.length >= buf.length) { await fetch('/out', { method: 'POST', body: b }); return; } buf.set(b, n); n += b.length; }, close: flush };
+try {
+  const t0 = performance.now();
+  const rel = { manifest: await (await fetch(new URL('manifest.json', REL))).json(), bytes: (p) => fetchBytes(new URL(p, REL)) };
+  await import(new URL('arcgen.js', REL).href); await import(new URL('arcmod.js', REL).href);
+  const makeArc = q.has('stubarc') ? async (g) => fetchBytes('/stub/arc_ki' + g + '.bin')
+    : arcPool({ rel, base: REL, workerUrl: new URL('../lib/arc-worker.js', location.href), say: send, status: () => {}, parallel: !q.has('serial') });
+  await send('browser: ' + navigator.userAgent + ', memory ' + navigator.deviceMemory + ' GB, ' + navigator.hardwareConcurrency + ' threads');
+  const c = await check(src, rel); if (!c.ok) throw new Error(c.problems.join(' / '));
+  let last = 0;
+  const r = await build(src, rel, sink, { makeArc, makeIcon, log: send, progress: (d, t, w) => { const now = performance.now(); if (now - last > 10000) { last = now; send(`  ${(100 * d / t).toFixed(0)}% ${w}`); } } });
+  await fetch('/done', { method: 'POST', body: 'ok ' + r.files + ' files in ' + ((performance.now() - t0) / 1000).toFixed(0) + ' s' });
+} catch (e) { await send('ERROR ' + (e.stack || e)); await fetch('/done', { method: 'POST', body: 'failed' }); }
+</script></body></html>
