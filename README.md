@@ -71,6 +71,12 @@ generates `out/arc_ki1.c` / `out/arc_ki2.c` from your own data build, so the NRO
   instead of one (`?loadsplit0`); and the collection a fight's start sets off has a frame of its own while the VS screen
   still shows. The Ship's load, Switch: slowest frame while the stage loads 650 to ~125 ms, the VS screen's last frame
   390 to ~280 ms (the match's start: its CPU, the pause menu's warm-up, the fight page's first layout)
+- ladder and fight start: the warm-up of the next opponent's art on the ladder screen (and the character select's) loads in
+  parts of 500 pictures a frame apart, and Direct Stream remembers which art set each picture belongs to (`?warmparts0`,
+  `?dsparse0`): on the PC, frames over 25 ms on the ladder screen 13-16 to 9 over four fights. The CPU opponent's arcade AI
+  is made in a loading frame of its own, not in the frame where the VS screen gives way to the fight (`?aiearly0`: PC 30 to
+  0.5 ms there, ~3x that on the Switch; the same fight, seeded hashes unchanged), and the pause menu's warm-up runs before the
+  session's first fight only (`?pausewarmall`: before each)
 - long sessions: 45 ladder fights in one session on the Switch (each won as it starts): the script heap stays at
   70-80 MB and ~200k objects, sound sits at its cap (~180 MB), and memory in use levels off at ~1.85 GB of the
   application's ~3.2 GB; what still grew late was the GPU texture blocks (16 MB each, 720 MB from fight 37 on: free space
