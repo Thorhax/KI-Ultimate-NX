@@ -295,21 +295,24 @@ GB(deleteSync) { int i = i_(0); if (i >= 0 && i < 256 && syncs[i]) { glDeleteSyn
 GB(clientWaitSync) { int i = i_(0); if (i < 0 || i >= 256 || !syncs[i]) return JS_NewUint32(c, GL_WAIT_FAILED); return JS_NewUint32(c, glClientWaitSync(syncs[i], u(1), (GLuint64)D_(c, v[2]))); }
 GB(getSyncParameter) { int i = i_(0); GLint r = 0; if (i >= 0 && i < 256 && syncs[i]) glGetSynciv(syncs[i], u(1), 1, NULL, &r); return JS_NewInt32(c, r); }
 
-// present(msaa fb | 0, colour fb, w, h, dst Uint8Array of w*h*4, mode): the canvas's picture, rows top first, RGBA as the
+// present(msaa fb | 0, colour fb, w, h, dst Uint8Array of w*h*4, mode[, x, y, rw, rh]): the canvas's picture, rows top first, RGBA as the
 // page wants it, premultiplied (mode 0: an opaque canvas, alpha 255; 1: drawn premultiplied; 2: drawn straight). The multisampled buffer is resolved into the colour one
-// first. The bindings and scissor test of the context are put back
-GB(present) { GLuint ms = u(0), fb = u(1); int w = i_(2), h = i_(3); size_t l; uint8_t *d = (uint8_t *)P(c, v[4], &l); int mode = i_(5); if (!d || l < (size_t)w * h * 4) V;
+// first. The bindings and scissor test of the context are put back. With x, y, rw, rh (rows counted from the top): only that
+// part, resolved, read and packed into dst (rw*rh*4), for a texture updated in place (Santa Jago's sweets, overrides.js)
+GB(present) { GLuint ms = u(0), fb = u(1); int w = i_(2), h = i_(3); size_t l; uint8_t *d = (uint8_t *)P(c, v[4], &l); int mode = i_(5);
+    int rx = 0, ry = 0, rw = w, rh = h; if (n >= 10) { rx = i_(6); ry = i_(7); rw = i_(8); rh = i_(9); if (rx < 0 || ry < 0 || rw < 1 || rh < 1 || rx + rw > w || ry + rh > h) V; }
+    if (!d || l < (size_t)rw * rh * 4) V; const int gy = h - ry - rh;   // GL counts rows from the bottom
     GLint rf = 0, df = 0, pb = 0, al = 4; glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &rf); glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &df); glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pb); glGetIntegerv(GL_PACK_ALIGNMENT, &al);
     GLboolean sc = glIsEnabled(GL_SCISSOR_TEST); if (sc) glDisable(GL_SCISSOR_TEST);
-    if (ms) { glBindFramebuffer(GL_READ_FRAMEBUFFER, ms); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb); glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST); }
+    if (ms) { glBindFramebuffer(GL_READ_FRAMEBUFFER, ms); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb); glBlitFramebuffer(rx, gy, rx + rw, gy + rh, rx, gy, rx + rw, gy + rh, GL_COLOR_BUFFER_BIT, GL_NEAREST); }
     glBindFramebuffer(GL_READ_FRAMEBUFFER, fb); if (pb) glBindBuffer(GL_PIXEL_PACK_BUFFER, 0); glPixelStorei(GL_PACK_ALIGNMENT, 4);
     static int rbt = -1; if (rbt < 0) rbt = getenv("KI_RBTIME") || strstr(gles_query_, "rbtime") ? 1 : 0; struct timespec t0, t1, t2, t3; if (rbt) { clock_gettime(CLOCK_MONOTONIC, &t0); glFinish(); clock_gettime(CLOCK_MONOTONIC, &t1); }
-    uint8_t *r = room((size_t)w * h * 4); glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, r);
+    uint8_t *r = room((size_t)rw * rh * 4); glReadPixels(rx, gy, rw, rh, GL_RGBA, GL_UNSIGNED_BYTE, r);
     if (rbt) clock_gettime(CLOCK_MONOTONIC, &t2);
-    for (int y = 0; y < h; y++) { const uint8_t *s = r + (size_t)(h - 1 - y) * w * 4; uint8_t *o = d + (size_t)y * w * 4; if (mode == 1) memcpy(o, s, (size_t)w * 4); else if (mode == 0) for (int x = 0; x < w; x++, s += 4, o += 4) { o[0] = s[0]; o[1] = s[1]; o[2] = s[2]; o[3] = 255; }
-        else for (int x = 0; x < w; x++, s += 4, o += 4) { unsigned a = s[3]; o[0] = (s[0] * a + 127) / 255; o[1] = (s[1] * a + 127) / 255; o[2] = (s[2] * a + 127) / 255; o[3] = a; } }
+    for (int y = 0; y < rh; y++) { const uint8_t *s = r + (size_t)(rh - 1 - y) * rw * 4; uint8_t *o = d + (size_t)y * rw * 4; if (mode == 1) memcpy(o, s, (size_t)rw * 4); else if (mode == 0) for (int x = 0; x < rw; x++, s += 4, o += 4) { o[0] = s[0]; o[1] = s[1]; o[2] = s[2]; o[3] = 255; }
+        else for (int x = 0; x < rw; x++, s += 4, o += 4) { unsigned a = s[3]; o[0] = (s[0] * a + 127) / 255; o[1] = (s[1] * a + 127) / 255; o[2] = (s[2] * a + 127) / 255; o[3] = a; } }
     if (rbt) { clock_gettime(CLOCK_MONOTONIC, &t3); static int k; static double a1, a2, a3; a1 += (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6; a2 += (t2.tv_sec - t1.tv_sec) * 1e3 + (t2.tv_nsec - t1.tv_nsec) / 1e6; a3 += (t3.tv_sec - t2.tv_sec) * 1e3 + (t3.tv_nsec - t2.tv_nsec) / 1e6;
-        if (++k == 20) { gl_say("rbtime %dx%d: gpu wait %.1f ms, glReadPixels %.1f ms, flip %.1f ms (mean of 20)", w, h, a1 / k, a2 / k, a3 / k); k = 0; a1 = a2 = a3 = 0; } }
+        if (++k == 20) { gl_say("rbtime %dx%d: gpu wait %.1f ms, glReadPixels %.1f ms, flip %.1f ms (mean of 20)", rw, rh, a1 / k, a2 / k, a3 / k); k = 0; a1 = a2 = a3 = 0; } }
     glBindFramebuffer(GL_READ_FRAMEBUFFER, rf); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, df); if (pb) glBindBuffer(GL_PIXEL_PACK_BUFFER, pb); glPixelStorei(GL_PACK_ALIGNMENT, al); if (sc) glEnable(GL_SCISSOR_TEST); V; }
 // straight(src premultiplied sw x sh, dst straight dw x dh): the canvas's own pixels (2D drawImage, textures of other
 // contexts), scaled nearest when the framebuffer is smaller than the canvas

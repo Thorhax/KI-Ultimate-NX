@@ -120,6 +120,10 @@ void gfx_tex_image(int id, int w, int h, const uint8_t *p) {
         t->size = sz; t->w = w; t->h = h; dkImageInitialize(&t->img, &l, blocks[t->block].mem, t->off); dkImageViewDefaults(&t->view, &t->img); dkImageDescriptorInitialize((DkImageDescriptor *)dkMemBlockGetCpuAddr(desc_mem) + id, &t->view, false, false); dirty_desc = true; }
     note("tex %d %dx%d block %d+%x size %x\n", id, w, h, t->block, t->off, t->size); if (p) put(id, p); }
 void gfx_tex_sub(int id, int w, int h, const uint8_t *p) { Tex *t = &tex[id]; if (!t->size || t->w != w || t->h != h) { gfx_tex_image(id, w, h, p); return; } dkCmdBufBarrier(C, DkBarrier_Full, 0); put(id, p); }
+void gfx_tex_rect(int id, int x, int y, int w, int h, const uint8_t *p) { Tex *t = &tex[id]; uint32_t n = 4u * w * h; if (!t->size || x < 0 || y < 0 || w < 1 || h < 1 || x + w > t->w || y + h > t->h || n > STAGING) return;
+    dkCmdBufBarrier(C, DkBarrier_Full, 0); if (fr[cur].st + n > STAGING) more();
+    memcpy((char *)dkMemBlockGetCpuAddr(fr[cur].staging) + fr[cur].st, p, n); DkCopyBuf b = {dkMemBlockGetGpuAddr(fr[cur].staging) + fr[cur].st, 0, 0}; DkImageRect r = {(uint32_t)x, (uint32_t)y, 0, (uint32_t)w, (uint32_t)h, 1};
+    dkCmdBufCopyBufferToImage(C, &b, &t->view, &r, 0); fr[cur].st += (n + 0xFF) & ~0xFFu; dirty_desc = true; st.uploads++; st.bytes += n; if (++hw % 1500 == 0) more(); }
 void gfx_tex_copy_screen(int id) { Tex *t = &tex[id]; if (!t->size) return; bind(); dkCmdBufBarrier(C, DkBarrier_Full, 0); DkImageView v; dkImageViewDefaults(&v, &fb[slot]); DkImageRect a = {0, 0, 0, W, H, 1}, b = {0, 0, 0, t->w, t->h, 1};
     dkCmdBufBlitImage(C, &v, &a, &t->view, &b, DkBlitFlag_FlipY, 0); dirty_desc = true; }
 

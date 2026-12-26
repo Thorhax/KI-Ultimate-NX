@@ -936,6 +936,10 @@ GLF(g_image) { int w, h; const uint8_t *p = NULL;
     gfx_tex_image(bound[unit], w, h, p); return JS_UNDEFINED; }
 GLF(g_sub) { int w, h; const uint8_t *p; if (n >= 9) { w = I(4); h = I(5); size_t len; p = bytes_of(c, v[8], &len); } else p = source(c, v[6], &w, &h);
     if (!p) return JS_ThrowTypeError(c, "texSubImage2D: no pixels (%dx%d)", w, h); gfx_tex_sub(bound[unit], w, h, p); return JS_UNDEFINED; }
+// texSubRect_(x, y, w, h, pixels): a part of the bound texture (rows top first, packed w*h*4, as they are); not WebGL's
+// texSubImage2D, which makes the texture again at w x h (overrides.js: Santa Jago's sweets)
+GLF(g_subrect) { int x = I(0), y = I(1), w = I(2), h = I(3); size_t len; const uint8_t *p = bytes_of(c, v[4], &len); if (!p || w < 1 || h < 1 || len < (size_t)w * h * 4) return JS_FALSE;
+    gfx_tex_rect(bound[unit], x, y, w, h, p); return JS_TRUE; }
 GLF(g_param) { if (I(1) == 0x2800) gfx_tex_filter(bound[unit], I(2) != 0x2600); return JS_UNDEFINED; }
 GLF(g_copy) { gfx_tex_copy_screen(bound[unit]); return JS_UNDEFINED; }
 GLF(g_clear) { gfx_clear(); return JS_UNDEFINED; }
@@ -958,7 +962,7 @@ GLF(js_mem) { uint64_t u = 0, tot = 0;
 static const JSCFunctionListEntry gl_functions[] = {
 #define E(n, f, k) JS_CFUNC_DEF(n, k, f)
     E("getUniformLocation", g_loc, 2), E("uniform1i", g_u1i, 2), E("uniform2i", g_u2i, 3), E("uniform1f", g_u1f, 2), E("uniform2f", g_u2f, 3), E("uniform4f", g_u4f, 5), E("uniform4fv", g_u4fv, 2),
-    E("activeTexture", g_active, 1), E("bindTexture", g_bind, 2), E("createTexture", g_newtex, 0), E("deleteTexture", g_deltex, 1), E("pixelStorei", g_store, 2), E("texImage2D", g_image, 6), E("texSubImage2D", g_sub, 7),
+    E("activeTexture", g_active, 1), E("bindTexture", g_bind, 2), E("createTexture", g_newtex, 0), E("deleteTexture", g_deltex, 1), E("pixelStorei", g_store, 2), E("texImage2D", g_image, 6), E("texSubRect_", g_subrect, 5), E("texSubImage2D", g_sub, 7),
     E("texParameteri", g_param, 3), E("copyTexSubImage2D", g_copy, 8), E("clear", g_clear, 1), E("enable", g_enable, 1), E("disable", g_disable, 1), E("scissor", g_scissor, 4), E("blendFunc", g_blend, 2),
     E("blendEquation", g_equation, 1), E("blendEquationSeparate", g_equation, 2), E("bufferSubData", g_data, 5), E("drawArrays", g_draw, 3),
     E("viewport", g_nop, 4), E("clearColor", g_nop, 4), E("useProgram", g_nop, 1), E("bindVertexArray", g_nop, 1), E("bindBuffer", g_nop, 2), E("bufferData", g_nop, 3), E("createBuffer", g_nop, 0), E("createVertexArray", g_nop, 0),

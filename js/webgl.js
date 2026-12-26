@@ -65,6 +65,9 @@
       N.present(this.ms_ || 0, this.fb_, this.fw_, this.fh_, this.buf_, !this.attrs_.alpha ? 0 : this.attrs_.premultipliedAlpha ? 1 : 2); this.dirty_ = false; this.ver_++; if (this.later_) { this.later_ = false; later.delete(this); } }
     pic_() { this.grab_(); if (this.texVer_ !== this.ver_) { this.tex_ = nx.texture(this.tex_ || 0, this.fw_, this.fh_, this.buf_); this.texVer_ = this.ver_; } return this.tex_; }
     // the canvas's own pixels (straight RGBA at the canvas's size) for drawImage and textures elsewhere
+    // a part of the picture (x, y, w, h in the framebuffer's pixels, rows top first, premultiplied as buf_) into out (w*h*4), for a
+    // texture updated in place (overrides.js: Santa Jago's sweets); buf_ and dirty_ are left as they were
+    readRect_(x, y, w, h, out) { if (S.cur !== this) use(this); if (this.resized_) this.size_(); N.present(this.ms_ || 0, this.fb_, this.fw_, this.fh_, out, !this.attrs_.alpha ? 0 : this.attrs_.premultipliedAlpha ? 1 : 2, x, y, w, h); }
     toPixels_(px) { this.grab_(true); if (this.pxVer_ === this.ver_ && this.pxArr_ === px) return; N.straight(this.buf_, this.fw_, this.fh_, px, this.canvas.width, this.canvas.height); this.pxVer_ = this.ver_; this.pxArr_ = px; }
     mark_() { if (!this.draw_) { this.dirty_ = true; if (this.resized_) { this.size_(); this.apply_(); } } }
     pre_() { if (S.cur !== this) use(this); if (this.resized_ && !this.draw_) { this.size_(); this.apply_(); } }

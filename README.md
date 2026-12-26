@@ -104,8 +104,12 @@ are. The Santa Jago add-on is a Windows installer that builds its pack from your
 it on the PC, then copy its `Santa Jago` folder. Its sweets are a 3D effect (three.js, `Request` / `Headers` in
 `js/env.js` for its model loader). Their picture, a 960 x 540 WebGL canvas made a texture each frame they fly, goes up as
 the GL read gives it (premultiplied, as the game's textures are), not drawn into a 2D canvas and premultiplied again
-(`?webgltexold`: as before): Switch, 11 to 7 ms a frame with sweets out (the Mesa 26 build: 7.5 to 3.7 ms). Stages whose
-picture is a 3D model show their preview picture, as fights here keep 2D stages.
+(`?webgltexold`: as before): Switch, 11 to 7 ms a frame with sweets out (the Mesa 26 build: 7.5 to 3.7 ms). Most frames
+only a few sweets fly, so only the part of the picture they cover is read and sent up, with the part the last upload had them
+in (their three.js boxes through the effect's screen camera; a part over half the picture goes whole; `?sweetsfull`: whole
+each frame; `?sweetscheck`: each part checked against a whole read, 0 pixels off on the PC and the Switch). Switch (Mesa 26),
+the read and upload 2.74 to ~1.1 ms a frame with sweets out; Santa Jago on the Ship (KI2's heaviest stage here) 55.7 to
+57.8-59.5 fps (KI2 Jago: 60). Stages whose picture is a 3D model show their preview picture, as fights here keep 2D stages.
 
 ## Build
 - Switch: `sh build.sh` (devkitA64, libnx, deko3d; set `DEVKITPRO`) -> `out/ki-port.nro`

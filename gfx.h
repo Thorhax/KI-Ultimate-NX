@@ -16,6 +16,7 @@ void gfx_exit(void);
 int  gfx_tex_new(void);
 void gfx_tex_image(int t, int w, int h, const uint8_t *rgba);          // NULL: storage only
 void gfx_tex_sub(int t, int w, int h, const uint8_t *rgba);
+void gfx_tex_rect(int t, int x, int y, int w, int h, const uint8_t *rgba);   // a part (rows top first, packed w*h*4) of a texture made before
 void gfx_tex_filter(int t, bool linear);
 void gfx_tex_free(int t);
 void gfx_tex_copy_screen(int t);                                       // bottom row first, as glCopyTexSubImage2D

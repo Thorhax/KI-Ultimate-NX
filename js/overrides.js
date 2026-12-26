@@ -139,16 +139,40 @@ A.render = function (bg) {
 // The same for a WebGL canvas made a texture itself (Santa Jago's 3D sweets, 960 x 540 each frame they fly): its read picture
 // (premultiplied, as the game's textures are) goes up as it is, not made straight for the canvas and premultiplied again
 // (Switch: ~11 ms a frame with sweets out). ?webgltexold: as before
+// Most frames only a few sweets fly, so only the part of their picture they cover is read and sent up, together with the part
+// the last upload had them in (outside both, the picture is clear both times): their boxes (three.js, from the models), seen
+// through the effect's screen camera, 3 pixels around. A first upload, or a part over half the picture, goes whole. Switch:
+// 2.75 ms a frame with sweets out for the read and upload. ?sweetsfull: the whole picture each frame; ?sweetscheck: each part
+// checked against a whole read (a copy of the texture kept here), mismatched pixels printed
 if (globalThis.KIGL && !/noalias/.test(nx.query)) { const P = KIGL.prototype, texture = P.texture, update = P.updateTexture, direct = !/webgltexold/.test(nx.query);
+  const parts = direct && !/sweetsfull/.test(nx.query) && globalThis.KISweetsEffect, check = parts && /sweetscheck/.test(nx.query), ck = { part: 0, whole: 0, bad: 0, badF: 0, area: 0 };
+  if (parts) { const SP = KISweetsEffect.prototype, d0 = SP.draw; SP.draw = function (...a) { if (this.canvas) this.canvas.sweets_ = this; return d0.apply(this, a); }; }
+  const boxOf = (e, x) => { const T = e.THREE; if (!T || !e.items) return null; const b = e.box3_ ||= new T.Box3(), kx = x.fw_ / 1920, ky = x.fh_ / 1080; let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+    for (const it of e.items) { b.setFromObject(it.mesh); if (b.isEmpty()) continue; if (b.min.x < x0) x0 = b.min.x; if (b.max.x > x1) x1 = b.max.x; if (-b.max.y < y0) y0 = -b.max.y; if (-b.min.y > y1) y1 = -b.min.y; }
+    if (x0 > x1) return [0, 0, 0, 0];
+    const l = Math.max(0, Math.floor(x0 * kx) - 3), t = Math.max(0, Math.floor(y0 * ky) - 3), r = Math.min(x.fw_, Math.ceil(x1 * kx) + 3), bt = Math.min(x.fh_, Math.ceil(y1 * ky) + 3);
+    return r > l && bt > t ? [l, t, r - l, bt - t] : [0, 0, 0, 0]; };
+  const union = (a, b) => { if (!a[2]) return b; if (!b[2]) return a; const l = Math.min(a[0], b[0]), t = Math.min(a[1], b[1]); return [l, t, Math.max(a[0] + a[2], b[0] + b[2]) - l, Math.max(a[1] + a[3], b[1] + b[3]) - t]; };
+  const mirror = (t, x, u, px) => { const m = t.mirror_ ||= new Uint8Array(x.fw_ * x.fh_ * 4); if (!u) { m.set(x.buf_); return; } for (let r = 0; r < u[3]; r++) m.set(px.subarray(r * u[2] * 4, (r + 1) * u[2] * 4), ((u[1] + r) * x.fw_ + u[0]) * 4);
+    const all = x.all_ ||= new Uint8Array(x.fw_ * x.fh_ * 4); x.readRect_(0, 0, x.fw_, x.fh_, all); const a32 = new Uint32Array(all.buffer), m32 = new Uint32Array(m.buffer); let bad = 0; for (let i = 0; i < a32.length; i++) if (a32[i] !== m32[i]) bad++;
+    ck.bad += bad; if (bad) ck.badF++; if (ck.part % 60 === 0) nx.print(`SWEETCHECK parts ${ck.part}, whole ${ck.whole}, mismatched pixels ${ck.bad} (in ${ck.badF} uploads), mean part ${(100 * ck.area / Math.max(1, ck.part)).toFixed(1)}% of the picture`); };
+  const partFill = (g, t, x, e) => {   // false: to be filled whole
+    if (t.aw_ !== x.fw_ || t.ah_ !== x.fh_ || !t.box_) return false; const cur = boxOf(e, x); if (!cur) return false; const u = union(cur, t.box_);
+    if (u[2] * u[3] * 2 > x.fw_ * x.fh_) return false;
+    t.box_ = cur; ck.part++; ck.area += u[2] * u[3] / (x.fw_ * x.fh_); if (!u[2]) return true;
+    const n = u[2] * u[3] * 4; if (!x.rbuf_ || x.rbuf_.length < n) x.rbuf_ = new Uint8Array(Math.max(n, 1 << 16));
+    x.readRect_(u[0], u[1], u[2], u[3], x.rbuf_); g.bindTexture(g.TEXTURE_2D, t.t); g.texSubRect_(u[0], u[1], u[2], u[3], x.rbuf_);
+    if (check) mirror(t, x, u, x.rbuf_); return true; };
+  const wholeBox = (t, x, src) => { const e = parts && src.sweets_; if (!e) return; t.box_ = boxOf(e, x); ck.whole++; if (check) mirror(t, x, null); };
   const src_ = (src) => src?.alias_ || (direct && src?.webgl_) || null;
   const fill = (g, t, x) => { x.grab_(true); g.bindTexture(g.TEXTURE_2D, t.t);
     if (t.aw_ !== x.fw_ || t.ah_ !== x.fh_) { g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, x.fw_, x.fh_, 0, g.RGBA, g.UNSIGNED_BYTE, null); t.aw_ = x.fw_; t.ah_ = x.fh_; }
     g.pixelStorei(g.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false); g.texSubImage2D(g.TEXTURE_2D, 0, 0, 0, x.fw_, x.fh_, g.RGBA, g.UNSIGNED_BYTE, x.buf_); g.pixelStorei(g.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true); };
   P.texture = function (src, o) { const x = src_(src); if (!x || x.lost_) return texture.call(this, src, o); const g = this.gl, t = { t: g.createTexture(), w: src.width, h: src.height };
-    fill(g, t, x); g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MIN_FILTER, g.LINEAR); g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MAG_FILTER, g.LINEAR);
+    fill(g, t, x); wholeBox(t, x, src); g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MIN_FILTER, g.LINEAR); g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MAG_FILTER, g.LINEAR);
     g.texParameteri(g.TEXTURE_2D, g.TEXTURE_WRAP_S, g.CLAMP_TO_EDGE); g.texParameteri(g.TEXTURE_2D, g.TEXTURE_WRAP_T, g.CLAMP_TO_EDGE); return t; };
   // a texture last filled from an alias and now from a plain canvas is made again at the canvas's size
-  P.updateTexture = function (t, src, o = {}) { const x = src_(src); if (x && !x.lost_) { this.flush(); fill(this.gl, t, x); return; }
+  P.updateTexture = function (t, src, o = {}) { const x = src_(src); if (x && !x.lost_) { this.flush(); if (parts && src.sweets_ && partFill(this.gl, t, x, src.sweets_)) return; fill(this.gl, t, x); wholeBox(t, x, src); return; }
     if (!t?.aw_) return update.call(this, t, src, o); this.flush(); const g = this.gl; t.aw_ = t.ah_ = 0; g.bindTexture(g.TEXTURE_2D, t.t); g.pixelStorei(g.UNPACK_PREMULTIPLY_ALPHA_WEBGL, !o.premultiplied);
     g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, g.RGBA, g.UNSIGNED_BYTE, src); g.pixelStorei(g.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true); }; }
 })();

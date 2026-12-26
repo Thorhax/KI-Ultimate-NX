@@ -15,6 +15,7 @@ int gfx_tex_new(void) { live++; if (freed_n) return freed[--freed_n]; if (next =
 static bool keep(void) { static int k = -1; if (k < 0) k = getenv("KI_SHOT_AT") != NULL; return k; }
 void gfx_tex_image(int t, int w, int h, const uint8_t *p) { uploads++; bytes += 4L * w * h; T[t].w = w; T[t].h = h; if (!keep()) return; T[t].p = realloc(T[t].p, 4L * w * h); if (p) memcpy(T[t].p, p, 4L * w * h); else memset(T[t].p, 0, 4L * w * h); }
 void gfx_tex_sub(int t, int w, int h, const uint8_t *p) { uploads++; bytes += 4L * w * h; if (keep() && T[t].p) for (int y = 0; y < h && y < T[t].h; y++) memcpy(T[t].p + 4L * y * T[t].w, p + 4L * y * w, 4L * (w < T[t].w ? w : T[t].w)); }
+void gfx_tex_rect(int t, int x, int y, int w, int h, const uint8_t *p) { if (x < 0 || y < 0 || w < 1 || h < 1 || x + w > T[t].w || y + h > T[t].h) return; uploads++; bytes += 4L * w * h; if (keep() && T[t].p) for (int r = 0; r < h; r++) memcpy(T[t].p + 4L * ((y + r) * T[t].w + x), p + 4L * r * w, 4L * w); }
 void gfx_tex_filter(int t, bool l) { T[t].linear = l; } void gfx_tex_free(int t) { live--; free(T[t].p); T[t].p = NULL; freed[freed_n++] = t; }
 void gfx_tex_copy_screen(int t) { if (shot && T[t].p && T[t].w == FW && T[t].h == FH) for (int y = 0; y < FH; y++) memcpy(T[t].p + 4L * y * FW, fb + 4L * (FH - 1 - y) * FW, 4L * FW); }
 // 4:3 sides (nx.backdrop), in software for screenshots: the rectangle averaged down to 1/32 (as the Switch's five halvings), then
