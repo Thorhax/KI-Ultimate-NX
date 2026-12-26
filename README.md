@@ -51,6 +51,27 @@ arcade code: the KI1 and KI2 programs in C are separate modules (`native/arc_ki1
   `installer/test/serve.mjs` with `test/browser.html` in a browser without the folder picker. Checked: `game.pak`,
   `arcade.pak` and the disk images byte for byte the same as `pack.py`'s, the skies the same once unpacked, the
   modules the same as `build.sh`'s; on the Switch the installer's NRO, modules and skies in fights and the closet
+- `js/update.js` - Options › Updates on the Switch: the game's own update menus (check, install, repair, roll back, the
+  notice at the main menu) work against the installer site's `release/` folder
+  (`raw.githubusercontent.com/Thorhax/KI-Ultimate-NX-Installer/main/release/`, so that repository must be public;
+  `native/update-url.txt` names another, for tests). `make_release.py` signs `manifest.json` (ECDSA P-256 over SHA-256,
+  `manifest.json.sig`; `--key`, by default `installer-work/update-signing-key.pem` beside the repository, never in it) and
+  the port checks that signature with the public key in `js/update.js`, then each file's SHA-256 and size. Files that differ
+  from the release download into `native/update/stage/` while the game runs; as the port quits, `host.c` moves each into
+  place (the one it replaces to `native/update/old/`, for Roll Back), and hbloader starts the new NRO. A failure puts back
+  what was moved and says so at the next start. The NRO keeps its icon (the release one has none: the update takes the
+  running NRO's). Saves, settings, arcade modules and custom packs are not touched, and shader cache files are only
+  fetched when missing. A release for another game version or another `ARC_ABI` is not installed: the player runs the
+  installer again. The release number is `NX_RELEASE` in `host.c`, shown as "1.0.4-beta NX 1" (`NX_RELEASE=<n> sh build.sh`
+  with `host.c` touched: a test build of another number); `make_release.py` reads it from the NRO, and `--notes FILE` gives
+  the patch notes the game shows. Checked on the Switch: NX 0 to NX 1 from a test server (the game restarted by itself on
+  the new NRO and said so), then Roll Back; on the PC also Repair (a changed and a removed file), a tampered manifest, no
+  server, a release for another game version, and a swap that fails
+- controls and sound defaults: fight buttons default to Switch Style (Y light punch, X heavy punch, L and ZR medium punch;
+  B light kick, A heavy kick, R and ZL medium kick); menus keep A to confirm and B to go back. A layout saved before is
+  moved to it once (`nx.padLayout`; finisher and assist shortcuts on those buttons are cleared, so ZL / ZR no longer hold
+  Ultra / Ultimate). Options › Controls Mapping draws the pad with Switch buttons whatever the preset. The Ultimate
+  Announcer is Original unless Dad Fighter is picked
 - `js/` - boot patches, browser stand-in, touch screen as the mouse (`touch.js`), check modes (`?stagecheck`, `?laycheck`
   (`&stylecold`: styles worked out from nothing too), `?arccheck`, `?dscheck`, `?shadercheck`); `&ftime=N` logs frames over N ms in parts
 - recording mode (for trailers and bug reports): `&rec=NAME` records from the start, `&capture` lets a script start it

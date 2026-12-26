@@ -55,6 +55,7 @@ static int load_(int game) { blocks_[game] = game == 1 ? arc_ki1_blocks : arc_ki
     ai_[game] = game == 1 ? arc_ki1_ai : arc_ki2_ai; ai_count_[game] = game == 1 ? &arc_ki1_ai_count : &arc_ki2_ai_count; return 1; }
 void arc_exit(void) {}
 #endif
+int arc_abi(void) { return ARC_ABI; }   // nx.arcAbi: update.js holds back an update made for other arcade modules
 enum { CODE1 = 0x33880, CODE2 = 0x2FC00 };
 static ArcFn *table(int game) {   // NULL: no blocks for this program
     if (!tables[game]) { if (!load_(game)) return NULL; const ArcBlock *l = blocks_[game]; int n = *count_[game], len = (game == 1 ? CODE1 : CODE2) >> 2;

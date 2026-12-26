@@ -20,7 +20,7 @@
 #include "net.h"
 #include "crypto.h"
 #include "gles.h"
-void arc_exit(void); JSValue js_arc(JSContext *c, JSValueConst t, int n, JSValueConst *v); JSValue js_big_allocs(JSContext *c, JSValueConst t, int n, JSValueConst *v); JSValue js_arc_blocks(JSContext *c, JSValueConst t, int n, JSValueConst *v);
+void arc_exit(void); int arc_abi(void); JSValue js_arc(JSContext *c, JSValueConst t, int n, JSValueConst *v); JSValue js_big_allocs(JSContext *c, JSValueConst t, int n, JSValueConst *v); JSValue js_arc_blocks(JSContext *c, JSValueConst t, int n, JSValueConst *v);
 #include "paint.h"
 #include "stage.h"
 #define STB_TRUETYPE_IMPLEMENTATION
@@ -42,6 +42,16 @@ static char root[256] = "sdmc:/switch/ki-ultimate";
 static char query[512] = "?";   // normal play; test options come from native/query.txt (Switch) or the command line (PC)
 static int max_frames;
 static bool quit;
+// the port's own release number, one more for each release (Options › Updates; installer/make_release.py reads it from the NRO)
+// NX_RELEASE=<n> sh build.sh (with host.c touched) makes a test build of another number
+#ifndef NX_RELEASE
+#define NX_RELEASE 1
+#endif
+#define NX_STR_(x) #x
+#define NX_STR(x) NX_STR_(x)
+__attribute__((used)) static const char nx_release_tag[] = "KIU-NX-RELEASE=" NX_STR(NX_RELEASE) ";";
+static char self_nro[512] = "sdmc:/switch/ki-ultimate/ki-port.nro";   // this program's NRO: argv[0] on the Switch
+static bool relaunch_;   // nx.relaunch(): quit, then hbloader starts this NRO again (location.reload; update.js after an update)
 
 // ---- log ----
 // native/log.txt is written by a thread of its own: a line written and flushed in place waited for the SD card, which serves
@@ -983,6 +993,7 @@ GLF(js_pad) { JSValue a = JS_NewArray(c); JS_SetPropertyUint32(c, a, 0, JS_NewIn
 GLF(js_now) { return JS_NewFloat64(c, now_ms()); }
 GLF(js_print) { const char *s = JS_ToCString(c, v[0]); say("%s", s ? s : "?"); JS_FreeCString(c, s); return JS_UNDEFINED; }
 GLF(js_quit) { quit = true; return JS_UNDEFINED; }
+GLF(js_relaunch) { relaunch_ = quit = true; return JS_UNDEFINED; }
 GLF(js_bitmaps) { return JS_NewInt64(c, bitmap_bytes); }
 // nx.hash(bytes[, more bytes...]): a 64-bit hash of the bytes (8 at a time; hex text), for caches keyed on large state
 GLF(js_noise) {   // noise(rgba): grey noise, opaque (mainmenu.js's VHS noise textures: 230k script steps on the Switch, ~0.3 s)
@@ -1187,7 +1198,7 @@ static void game(void *arg) {
     JS_SetPropertyStr(c, bp, "close", JS_NewCFunction(c, js_bitmap_close, "close", 0)); JS_SetPropertyStr(c, bp, "pixels", JS_NewCFunction(c, js_bitmap_pixels, "pixels", 0)); JS_SetClassProto(c, bitmap_id, bp);
     JS_SetPropertyFunctionList(c, gl, gl_functions, sizeof gl_functions / sizeof *gl_functions);
     static const JSCFunctionListEntry fns[] = {E("read", js_read, 1), E("size", js_size, 1), E("wsOpen", js_ws_open, 2), E("wsSend", js_ws_send, 2), E("wsClose", js_ws_close, 3), E("http", js_http, 5), E("netCancel", js_net_cancel, 1), E("netPoll", js_net_poll, 1), E("random", js_random, 1), E("keyboard", js_keyboard, 3), E("fnv16", js_fnv16, 2), E("fnvBytes", js_fnv_bytes, 2), E("sha256", js_sha256, 1), E("ecGenerate", js_ec_generate, 0), E("ecSign", js_ec_sign, 2), E("ecVerify", js_ec_verify, 3), E("ecPublic", js_ec_public, 1), E("write", js_write, 2), E("list", js_list, 1), E("remove", js_remove, 1), E("text", js_text, 1), E("bytes", js_bytes, 1), E("gunzip", js_gunzip, 1), E("inflate", js_inflate, 4), E("bitmap", js_bitmap, 4), E("decode", js_decode, 2),
-        E("decoded", js_decoded, 1), E("artFrame", js_art_frame, 4), E("glesTest", js_gles_test, 0), E("pad", js_pad, 0), E("touch", js_touch, 0), E("now", js_now, 0), E("print", js_print, 1), E("quit", js_quit, 0), E("run", js_run, 2), E("sourceHash", js_source_hash, 1), E("strokePrefix", js_stroke_prefix, 8), E("qbcTidy", js_qbc_tidy, 0), E("stats", js_stats, 0), E("mem", js_mem, 0), E("memParts", js_mem_parts, 0)
+        E("decoded", js_decoded, 1), E("artFrame", js_art_frame, 4), E("glesTest", js_gles_test, 0), E("pad", js_pad, 0), E("touch", js_touch, 0), E("now", js_now, 0), E("print", js_print, 1), E("quit", js_quit, 0), E("relaunch", js_relaunch, 0), E("run", js_run, 2), E("sourceHash", js_source_hash, 1), E("strokePrefix", js_stroke_prefix, 8), E("qbcTidy", js_qbc_tidy, 0), E("stats", js_stats, 0), E("mem", js_mem, 0), E("memParts", js_mem_parts, 0)
 #ifdef QJS_REFERRERS
         , E("debugPath", js_debug_path, 1), E("debugCounts", js_debug_counts, 0), E("debugFind", js_debug_find, 2)
 #endif
@@ -1204,7 +1215,9 @@ static void game(void *arg) {
       const char *v = strstr(query, "gldriver="); if (v) { char b[16]; snprintf(b, sizeof b, "%.*s", (int)strcspn(v + 9, "&"), v + 9); setenv("MESA_SWITCH_GL_DRIVER", b, 1); }
       v = strstr(query, "glthread="); if (v) setenv("MESA_SWITCH_GLTHREAD", v[9] == '1' ? "1" : "0", 1); }
 #endif
-    gles_query_ = query; gles_install(c, x); JS_SetPropertyStr(c, x, "gl", gl); JS_SetPropertyStr(c, x, "query", JS_NewString(c, query)); JS_SetPropertyStr(c, x, "width", JS_NewInt32(c, W)); JS_SetPropertyStr(c, x, "height", JS_NewInt32(c, H));
+    gles_query_ = query; gles_install(c, x); JS_SetPropertyStr(c, x, "gl", gl); JS_SetPropertyStr(c, x, "query", JS_NewString(c, query)); JS_SetPropertyStr(c, x, "release", JS_NewInt32(c, NX_RELEASE)); JS_SetPropertyStr(c, x, "arcAbi", JS_NewInt32(c, arc_abi()));
+    { size_t rl = strlen(root); const char *me = !strncmp(self_nro, root, rl) && self_nro[rl] == '/' ? self_nro + rl + 1 : self_nro; JS_SetPropertyStr(c, x, "self", JS_NewString(c, me)); }   // under the root: relative, as nx.read takes it
+    JS_SetPropertyStr(c, x, "width", JS_NewInt32(c, W)); JS_SetPropertyStr(c, x, "height", JS_NewInt32(c, H));
     JS_SetPropertyStr(c, x, "maxFrames", JS_NewInt32(c, max_frames)); JS_SetPropertyStr(c, g, "nx", x);
     say("start: script engine %.0f ms", now_ms() - t_main); JSValueConst a = JS_NewString(c, "native/env.js"); JS_FreeValue(c, js_run(c, JS_UNDEFINED, 1, &a)); a = JS_NewString(c, "native/boot.js"); JS_FreeValue(c, js_run(c, JS_UNDEFINED, 1, &a)); double tj = now_ms(); jobs(rt); if (strstr(query, "startlog")) say("start: waiting jobs %.0f ms", now_ms() - tj); say("start: game scripts done %.0f ms", now_ms() - t_main); if (strstr(query, "startlog")) say("start: %d scripts from qbc.bin (%.1f of %.1f MB, %d records): reading %.0f ms (%.1f MB read ahead by %.0f ms), making them %.0f ms, source hashes %.0f ms", st_n, st_bytes / 1048576.0, qbc_end / 1048576.0, qbc_n, st_io, qpre_bytes / 1048576.0, qpre_ms, st_de, st_hash);
     JSValue frame = JS_GetPropertyStr(c, g, "frame_"); JSValue pump = JS_GetPropertyStr(c, g, "pump_"), timers = JS_GetPropertyStr(c, g, "timers_"); double t0 = now_ms(), slow = 0, busy = 0; int count = 0, late = 0, over = 0; double shown = now_ms(); extern double gfx_waited;
@@ -1282,16 +1295,46 @@ static void clean_heap(void) {
     for (u64 end = at + size; at < end;) { MemoryInfo m; u32 page; if (R_FAILED(svcQueryMemory(&m, &page, at)) || !m.size) break; u64 to = m.addr + m.size < end ? m.addr + m.size : end; if ((m.type & 0xFF) == MemType_Heap && (m.attr & MemAttr_IsUncached)) { found += to - at; if (R_SUCCEEDED(svcSetMemoryAttribute((void *)at, to - at, 8, 0))) fixed += to - at; } at = to; }
     if (found) printf("heap: %llu MB left uncached by an earlier program, %llu MB put right\n", (unsigned long long)(found >> 20), (unsigned long long)(fixed >> 20)); }
 #endif
+// An update (js/update.js) is downloaded into native/update/stage/ while the game runs and listed in native/update/apply.txt,
+// a line a file: from, to, backup (paths under the root, a tab between; no backup: the old file is not kept). It is put in
+// place here, at exit, when nothing has those files open any more (the NRO's RomFS, Mesa's shader cache). Anything that
+// fails puts back what was moved and leaves native/update/result.json saying so; apply.txt goes either way.
+static void mkdirs_(char *p) { for (char *q = strchr(p + 1, '/'); q; q = strchr(q + 1, '/')) { if (q > p && q[-1] == ':') continue; *q = 0; mkdir(p, 0777); *q = '/'; } }
+static bool exists_(const char *p) { struct stat st; return !stat(p, &st); }
+static void update_swap(void) {
+    char lp[300]; full(lp, sizeof lp, "native/update/apply.txt"); FILE *f = fopen(lp, "r"); if (!f) return;
+    typedef struct { char from[300], to[300], bak[300]; bool moved, kept; } Swap; Swap *e = NULL; int n = 0, cap = 0; char line[1024];
+    while (fgets(line, sizeof line, f)) { line[strcspn(line, "\r\n")] = 0; char *t1 = strchr(line, '\t'); if (!t1) continue; *t1++ = 0; char *t2 = strchr(t1, '\t'); if (t2) *t2++ = 0;
+        if (!line[0] || !t1[0] || strstr(line, "..") || strstr(t1, "..") || (t2 && strstr(t2, ".."))) continue;
+        if (n == cap) { cap = cap ? cap * 2 : 64; Swap *g = realloc(e, cap * sizeof *e); if (!g) break; e = g; }
+        Swap *w = &e[n++]; memset(w, 0, sizeof *w); full(w->from, sizeof w->from, line); full(w->to, sizeof w->to, t1); if (t2 && t2[0]) full(w->bak, sizeof w->bak, t2); }
+    fclose(f); remove(lp);
+    char why[400] = ""; int i = 0;
+    for (; i < n && !why[0]; i++) { Swap *w = &e[i];
+        if (!exists_(w->from)) { snprintf(why, sizeof why, "%s was not downloaded", w->from + strlen(root) + 1); break; }
+        if (exists_(w->to)) { if (w->bak[0]) { remove(w->bak); mkdirs_(w->bak); if (rename(w->to, w->bak)) { snprintf(why, sizeof why, "could not move %s aside", w->to + strlen(root) + 1); break; } w->kept = true; }
+            else if (remove(w->to)) { snprintf(why, sizeof why, "could not replace %s", w->to + strlen(root) + 1); break; } }
+        mkdirs_(w->to); if (rename(w->from, w->to)) { snprintf(why, sizeof why, "could not put %s in place", w->to + strlen(root) + 1); if (w->kept) rename(w->bak, w->to); w->kept = false; break; }
+        w->moved = true; }
+    if (why[0]) {   // put back what was done, newest first
+        for (int j = i; j >= 0; j--) { if (j >= n) continue; Swap *w = &e[j]; if (w->moved) rename(w->to, w->from); if (w->kept) rename(w->bak, w->to); }
+        char rp[300]; full(rp, sizeof rp, "native/update/result.json"); FILE *r = fopen(rp, "w");
+        if (r) { fprintf(r, "{\"state\":\"failed\",\"result\":\"failed\",\"message\":\"The update could not be put in place (%s). Nothing was changed.\",\"updatedAt\":\"swap-%lld\"}\n", why, (long long)time(NULL)); fclose(r); }
+        printf("update: %s\n", why); }
+    else printf("update: %d files put in place\n", n);
+    free(e); }
 int main(int argc, char **argv) {
     t_main = now_ms();
 #ifdef __SWITCH__
+    if (argc > 0 && argv[0] && !strncmp(argv[0], "sdmc:/", 6) && strlen(argv[0]) < sizeof self_nro) strcpy(self_nro, argv[0]);
     socketInitializeDefault(); nxlinkStdio(); setvbuf(stdout, NULL, _IOLBF, 512); appletSetMediaPlaybackState(true); clean_heap();
     FILE *qf = fopen("sdmc:/switch/ki-ultimate/native/query.txt", "r"); if (qf) { char q[512]; if (fgets(q, sizeof q, qf)) { q[strcspn(q, "\r\n")] = 0; if (q[0]) strcpy(query, q); } fclose(qf); }   // other options, without rebuilding
 #else
-    if (argc > 1) snprintf(root, sizeof root, "%s", argv[1]); if (argc > 2) snprintf(query, sizeof query, "%s", argv[2]); if (argc > 3) max_frames = atoi(argv[3]);
+    if (argc > 1) snprintf(root, sizeof root, "%s", argv[1]); snprintf(self_nro, sizeof self_nro, "%s/ki-port.nro", root); if (argc > 2) snprintf(query, sizeof query, "%s", argv[2]); if (argc > 3) max_frames = atoi(argv[3]);
 #endif
     if (strstr(query, "&capture") || strstr(query, "&rec=")) { cap_v = cap_r0 = cap_a0 = real_ms(); cap_on = true; const char *q = strstr(query, "&capq="); if (q && atoi(q + 6) >= 50 && atoi(q + 6) <= 100) cap_q = atoi(q + 6); audio_lockstep(); }   // recording
     bool early = strstr(query, "bgearly"); if (early) qpre_start();   // the read-aheads: else once the shaders are read (the SD card serves one reader at a time)
+    { char a[300]; full(a, sizeof a, "native/update/apply.txt"); remove(a); }   // one left by a run that never got to its exit: not applied now
     char p[300]; full(p, sizeof p, "native/log.txt"); logf_ = fopen(p, "w"); log_start(); gfx_init(W, H); say("start: graphics %.0f ms", now_ms() - t_main); if (!early) qpre_start(); audio_init(); pak_open(); say("start: sound and packs %.0f ms", now_ms() - t_main);
     { const char *q = strstr(query, "&rec="); if (q) { char nm[64]; snprintf(nm, sizeof nm, "%.*s", (int)strcspn(q + 5, "&"), q + 5); cap_start(nm); } }
 #ifdef __SWITCH__
@@ -1314,8 +1357,10 @@ int main(int argc, char **argv) {
     gles_exit();   // the WebGL canvases' GL (Mesa's threads joined)
     arc_exit();   // the arcade modules' executable memory given back (arc.c)
     audio_exit(); gfx_exit(); log_stop(); if (logf_) fclose(logf_);
+    update_swap();   // after gfx_exit: the NRO's RomFS is closed
 #ifdef __SWITCH__
+    if (relaunch_ && envHasNextLoad()) envSetNextLoad(self_nro, self_nro);   // hbloader starts it again after this exits
     socketExit();
 #endif
-    return 0;
+    return relaunch_ ? 3 : 0;   // the PC build: 3 asks the test script to start it again
 }
