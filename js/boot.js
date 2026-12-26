@@ -408,6 +408,9 @@
       if (/loadlog/.test(nx.query)) nx.print('pause menu warmed in ' + (nx.now() - t).toFixed(0) + ' ms'); };
     (PATCH['js/game/native-test.js'] ||= []).push(['this.panels.forEach(p=>{p.input.parentElement.hidden=true;p.run.hidden=true;p.reset.hidden=true;});\n  this.syncPause();this.updateHUD();', 'this.panels.forEach(p=>{p.input.parentElement.hidden=true;p.run.hidden=true;p.reset.hidden=true;});\n  this.syncPause();this.updateHUD();globalThis.warmPause_?.(this);']);
   }
+  // the VS logo's model (img/kilogo.obj, 64 KB of text) was parsed again for each VS screen: 15.6 ms on the PC, ~45 on the
+  // Switch, among the VS screen's first frames. Parsed once and kept (three.js-free: the array is only uploaded). ?logoparse: each time
+  if (!/logoparse/.test(nx.query)) (PATCH['js/ui/logo3d.js'] ||= []).push(['const d = parse(t); this.n = d.length / 6;', 'const d = globalThis.nxLogoObj_ ||= parse(t); this.n = d.length / 6;']);
   // the collection a fight's start would set off, done while the VS screen still shows; in a frame of its own before the screen
   // changes (the logo still turning), as the match's start (playMatch, warmPause_, the fight page's first build) takes the next one
   if (!/gcold/.test(nx.query)) (PATCH['js/game/native-test.js'] ||= []).push(/loadsplit0/.test(nx.query) ? ['this.vsLogo?.stop();this.applyBlitz();this.vsLoading.remove();', 'this.vsLogo?.stop();this.applyBlitz();globalThis.gcNow_?.();this.vsLoading.remove();']

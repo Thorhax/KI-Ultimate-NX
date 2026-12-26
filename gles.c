@@ -337,8 +337,65 @@ GB(same) { JSValueConst a = v[0], b = v[1]; int64_t la, lb; if (JS_GetLength(c, 
     return JS_NewInt32(c, 1); }
 
 #define E(n, k) JS_CFUNC_DEF(#n, k, gb_##n)
+// upload(values, kinds, locations, atoms, caches, sizes): three.js's WebGLUniforms.upload for a material's plain-number uniforms
+// (float / vec2-4 / mat3-4 / int-bool, mat3-4 arrays), as its setters do it: each value against the uniform's cache (a script
+// array, kept up to date here too), GL told only of what differs. Samplers, structs and the rest stay in script (webgl.js).
+// The Arcade Ladders closet: ~1000 such uniforms a frame, ~a third of three.js's time on the Switch
+// atoms(names): their property keys, kept for good (the uniforms' names, a few hundred at most)
+static JSAtom at_value, at_needs, at_x, at_y, at_z, at_w, at_r, at_g, at_b, at_elements;
+static void *tptr(JSContext *c, JSValueConst o, size_t *bytes) { size_t off, bl, per; *bytes = 0; JSValue ab = JS_GetTypedArrayBuffer(c, o, &off, &bl, &per); if (JS_IsException(ab)) { JS_FreeValue(c, JS_GetException(c)); return NULL; }
+    size_t sz; uint8_t *p = JS_GetArrayBuffer(c, &sz, ab); JS_FreeValue(c, ab); if (!p || off + bl > sz) return NULL; *bytes = bl; return p + off; }
+GB(atoms) { int64_t len; size_t ob; int32_t *o = (int32_t *)tptr(c, v[1], &ob); if (JS_GetLength(c, v[0], &len) < 0 || !o || ob < (size_t)len * 4) return JS_ThrowTypeError(c, "atoms: bad arguments");
+    for (int64_t i = 0; i < len; i++) { JSValue x = JS_GetPropertyInt64(c, v[0], i); o[i] = (int32_t)JS_ValueToAtom(c, x); JS_FreeValue(c, x); } V; }
+static int nums(JSContext *c, JSValueConst a, int n, double *d) {   // n numbers of a script array (or typed array); 0: not all numbers
+    for (int i = 0; i < n; i++) { JSValue x = JS_GetPropertyUint32(c, a, i); bool ok = num(x, d + i); JS_FreeValue(c, x); if (!ok) return 0; } return 1; }
+static bool cached(JSContext *c, JSValueConst cache, int n, const double *d) {   // cache[0..n) holds d number for number (as === would say)
+    for (int i = 0; i < n; i++) { JSValue x = JS_GetPropertyUint32(c, cache, i); double y; bool ok = num(x, &y); JS_FreeValue(c, x); if (!ok || y != d[i]) return false; } return true; }
+static void keep(JSContext *c, JSValueConst cache, int n, const double *d) { for (int i = 0; i < n; i++) JS_SetPropertyUint32(c, cache, i, JS_NewFloat64(c, d[i])); }
+static int vec(JSContext *c, JSValueConst x, int n, double *d) {   // a VectorN (x y z w), a Color (r g b) or an array of n numbers
+    JSValue a = JS_GetProperty(c, x, at_x); if (!JS_IsUndefined(a)) { JSValue y = JS_GetProperty(c, x, at_y), z = n > 2 ? JS_GetProperty(c, x, at_z) : JS_UNDEFINED, w = n > 3 ? JS_GetProperty(c, x, at_w) : JS_UNDEFINED;
+        int ok = num(a, d) && num(y, d + 1) && (n < 3 || num(z, d + 2)) && (n < 4 || num(w, d + 3)); JS_FreeValue(c, a); JS_FreeValue(c, y); JS_FreeValue(c, z); JS_FreeValue(c, w); return ok ? 1 : 0; }
+    if (n == 3) { JSValue r = JS_GetProperty(c, x, at_r); if (!JS_IsUndefined(r)) { JSValue g = JS_GetProperty(c, x, at_g), b = JS_GetProperty(c, x, at_b); int ok = num(r, d) && num(g, d + 1) && num(b, d + 2); JS_FreeValue(c, r); JS_FreeValue(c, g); JS_FreeValue(c, b); return ok ? 2 : 0; } }
+    int64_t len; if (!JS_IsObject(x) || JS_GetLength(c, x, &len) < 0 || len != n) { JS_FreeValue(c, JS_GetException(c)); return 0; } return nums(c, x, n, d) ? 3 : 0; }
+GB(upload) {
+    if (!at_value) { at_value = JS_NewAtom(c, "value"); at_needs = JS_NewAtom(c, "needsUpdate"); at_x = JS_NewAtom(c, "x"); at_y = JS_NewAtom(c, "y"); at_z = JS_NewAtom(c, "z"); at_w = JS_NewAtom(c, "w"); at_r = JS_NewAtom(c, "r"); at_g = JS_NewAtom(c, "g"); at_b = JS_NewAtom(c, "b"); at_elements = JS_NewAtom(c, "elements"); }
+    size_t nk, nl, na, ns; const int8_t *k = (const int8_t *)tptr(c, v[1], &nk); const int32_t *l = (const int32_t *)tptr(c, v[2], &nl), *at = (const int32_t *)tptr(c, v[3], &na), *sz = (const int32_t *)tptr(c, v[5], &ns);
+    if (!k || !l || !at || !sz || nl < nk * 4 || na < nk * 4 || ns < nk * 4) return JS_ThrowTypeError(c, "upload: bad tables");
+    static float f[16 * 64]; double d[16];
+    for (size_t i = 0; i < nk; i++) { int kind = k[i]; if (!kind) continue;
+        JSValue un = JS_GetProperty(c, v[0], (JSAtom)at[i]); if (!JS_IsObject(un)) { JS_FreeValue(c, un); continue; }
+        JSValue nu = JS_GetProperty(c, un, at_needs); bool skip = JS_IsBool(nu) && !JS_ToBool(c, nu); JS_FreeValue(c, nu); if (skip) { JS_FreeValue(c, un); continue; }
+        JSValue x = JS_GetProperty(c, un, at_value); JS_FreeValue(c, un); JSValue cache = JS_GetPropertyUint32(c, v[4], (uint32_t)i); GLint loc = l[i];
+        switch (kind) {
+        case 1: if ((num(x, d) || !JS_ToFloat64(c, d, x)) && !cached(c, cache, 1, d)) { glUniform1f(loc, (float)d[0]); keep(c, cache, 1, d); } break;
+        case 2: case 3: case 4: { int n2 = kind; if (vec(c, x, n2, d) && !cached(c, cache, n2, d)) { for (int j = 0; j < n2; j++) f[j] = (float)d[j];
+            if (n2 == 2) glUniform2fv(loc, 1, f); else if (n2 == 3) glUniform3fv(loc, 1, f); else glUniform4fv(loc, 1, f); keep(c, cache, n2, d); } break; }
+        case 5: case 6: { int n2 = kind == 5 ? 9 : 16; JSValue e = JS_GetProperty(c, x, at_elements); JSValueConst src = JS_IsUndefined(e) ? x : e;
+            if (nums(c, src, n2, d) && !cached(c, cache, n2, d)) { for (int j = 0; j < n2; j++) f[j] = (float)d[j]; if (n2 == 9) glUniformMatrix3fv(loc, 1, GL_FALSE, f); else glUniformMatrix4fv(loc, 1, GL_FALSE, f); keep(c, cache, n2, d); }
+            JS_FreeValue(c, e); break; }
+        case 7: { JSValue c0 = JS_GetPropertyUint32(c, cache, 0); bool same = JS_IsStrictEqual(c, c0, x); JS_FreeValue(c, c0);
+            if (!same) { int32_t iv = JS_ToBool(c, x); if (!JS_IsBool(x)) JS_ToInt32(c, &iv, x); glUniform1i(loc, iv); JS_SetPropertyUint32(c, cache, 0, JS_DupValue(c, x)); } break; }
+        case 8: case 9: { int bs = kind == 8 ? 16 : 9, cnt = sz[i]; if (cnt < 1 || cnt * bs > 16 * 64) break; JSValue first = JS_GetPropertyUint32(c, x, 0); bool flat = JS_IsNumber(first); JS_FreeValue(c, first);
+            bool ok = true; if (flat) { for (int j = 0; j < cnt * bs && ok; j++) { JSValue y = JS_GetPropertyUint32(c, x, j); double q; ok = num(y, &q); f[j] = (float)q; JS_FreeValue(c, y); } }
+            else for (int m = 0; m < cnt && ok; m++) { JSValue mm = JS_GetPropertyUint32(c, x, m), e = JS_GetProperty(c, mm, at_elements); ok = nums(c, e, bs, d); for (int j = 0; j < bs; j++) f[m * bs + j] = (float)d[j]; JS_FreeValue(c, e); JS_FreeValue(c, mm); }
+            if (ok) { if (bs == 16) glUniformMatrix4fv(loc, cnt, GL_FALSE, f); else glUniformMatrix3fv(loc, cnt, GL_FALSE, f); } break; }
+        }
+        JS_FreeValue(c, x); JS_FreeValue(c, cache); }
+    V; }
+// mats(u1, m1, u2, m2, u3, m3): three.js's per-draw matrices (modelViewMatrix, normalMatrix, modelMatrix: setValueM4 / M3 on
+// a Matrix4 / Matrix3) in one call, the same cache test; a missing uniform (undefined) is passed over
+static JSAtom at_addr, at_cache, at_n;
+GB(mats) { if (!at_addr) { at_addr = JS_NewAtom(c, "addr"); at_cache = JS_NewAtom(c, "cache"); at_n = JS_NewAtom(c, "n"); at_elements = at_elements ? at_elements : JS_NewAtom(c, "elements"); }
+    double d[16]; float f[16];
+    for (int i = 0; i + 1 < n; i += 2) { if (!JS_IsObject(v[i])) continue; JSValue a = JS_GetProperty(c, v[i], at_addr), ln = JS_GetProperty(c, a, at_n); int32_t loc = -1; JS_ToInt32(c, &loc, ln); JS_FreeValue(c, ln); JS_FreeValue(c, a); if (loc < 0) continue;
+        JSValue e = JS_GetProperty(c, v[i + 1], at_elements); int64_t len = 0; if (JS_IsObject(e)) JS_GetLength(c, e, &len);
+        if ((len == 16 || len == 9) && nums(c, e, (int)len, d)) { JSValue cache = JS_GetProperty(c, v[i], at_cache);
+            if (!cached(c, cache, (int)len, d)) { for (int j = 0; j < len; j++) f[j] = (float)d[j]; if (len == 16) glUniformMatrix4fv(loc, 1, GL_FALSE, f); else glUniformMatrix3fv(loc, 1, GL_FALSE, f); keep(c, cache, (int)len, d); }
+            JS_FreeValue(c, cache); }
+        JS_FreeValue(c, e); }
+    V; }
 static const JSCFunctionListEntry fns[] = {
-    E(ok, 0), E(error, 0), E(make, 0), E(use, 1), E(drop, 1), E(present, 6), E(straight, 6), E(same, 2), E(imageSize, 1),
+    E(ok, 0), E(error, 0), E(make, 0), E(use, 1), E(drop, 1), E(present, 6), E(straight, 6), E(same, 2), E(upload, 6), E(atoms, 2), E(mats, 6), E(imageSize, 1),
     E(activeTexture, 1), E(attachShader, 2), E(bindAttribLocation, 3), E(bindBuffer, 2), E(bindBufferBase, 3), E(bindBufferRange, 5), E(bindFramebuffer, 2), E(bindRenderbuffer, 2),
     E(bindTexture, 2), E(bindVertexArray, 1), E(blendColor, 4), E(blendEquation, 1), E(blendEquationSeparate, 2), E(blendFunc, 2), E(blendFuncSeparate, 4), E(blitFramebuffer, 10),
     E(bufferData, 3), E(bufferSubData, 3), E(getBufferSubData, 3), E(checkFramebufferStatus, 1), E(clear, 1), E(clearBufferfv, 3), E(clearBufferiv, 3), E(clearBufferuiv, 3), E(clearBufferfi, 4),

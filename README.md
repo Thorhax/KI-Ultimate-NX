@@ -22,7 +22,14 @@ generates `out/arc_ki1.c` / `out/arc_ki2.c` from your own data build, so the NRO
   before, 2.8 s the first time, 1.8 s once kept (958 + 387 ms on a second visit in one session); the closet's frames ~63 to
   ~55 ms; fights the same. `&gldriver=zink`: Zink on NVK (no faster here); `&glthread=1`: Mesa's GL thread (no change). The
   contexts are let go on the game's thread as it ends: one still current on a thread that has ended cannot be destroyed, and
-  with Mesa 26 its GPU session stayed open after the port quit from the closet, so the homebrew menu crashed as it started again
+  with Mesa 26 its GPU session stayed open after the port quit from the closet, so the homebrew menu crashed as it started again.
+  With Mesa 26 a picture is read as soon as it is drawn: the GPU is done ~1 ms after the last draw, while read at the next
+  frame's start (as Mesa 20 wants it) it waited ~11 ms behind the page's own drawing (`?webgllater`: as Mesa 20). Of three.js's
+  ~32 ms a frame in the closet only ~2.5 ms is GL; the rest is script, mostly per draw: each switch to one of its 80 materials
+  sends that material's uniforms (~1000 a frame), and each draw its three matrices. Those uniforms with plain numbers go from C
+  (`gles.c` upload / mats: the setters' own cache test; `?nxupload0`, `?nxmats0`), and opaque objects are drawn by program first,
+  so the lights go 12 times a frame in place of ~30 (`?progsort0`; the closet's held picture came out the same). Switch, the
+  closet, one session: the read 13.4 to ~4.5 ms, three.js 32.7 to 28.9 ms, 17.2 to 23 fps
 - `stage.h`, `paint.h`, `arc.c`, `arc.h`, `mips.c` - C speed-ups (stages, page painter, arcade CPU)
 - `arcgen.js` - turns the game's generated arcade program into C
 - `js/` - boot patches, browser stand-in, touch screen as the mouse (`touch.js`), check modes (`?stagecheck`, `?laycheck`
@@ -79,7 +86,11 @@ generates `out/arc_ki1.c` / `out/arc_ki2.c` from your own data build, so the NRO
   still); the end of a fight's load (the World and its CPU, the training tools, the stage props) runs over three frames
   instead of one (`?loadsplit0`); and the collection a fight's start sets off has a frame of its own while the VS screen
   still shows. The Ship's load, Switch: slowest frame while the stage loads 650 to ~125 ms, the VS screen's last frame
-  390 to ~280 ms (the match's start: its CPU, the pause menu's warm-up, the fight page's first layout)
+  390 to ~280 ms (the match's start: its CPU, the pause menu's warm-up, the fight page's first layout). The VS logo's model
+  (64 KB of text) is parsed once and kept, not again for each VS screen (`?logoparse`: each time; 15.6 ms on the PC; on the
+  Switch the second VS screen's slow frames 494 to 423 ms in all). Tried and left out: the collection run as soon as the
+  fight is loaded rather than as the VS clip ends (Switch: the 120-170 ms only moved), and Santa Jago's sweets read a frame
+  late through a pixel buffer (no gain over the read at once: ~1 ms either way)
 - ladder and fight start: the warm-up of the next opponent's art on the ladder screen (and the character select's) loads in
   parts of 500 pictures a frame apart, and Direct Stream remembers which art set each picture belongs to (`?warmparts0`,
   `?dsparse0`): on the PC, frames over 25 ms on the ladder screen 13-16 to 9 over four fights. The CPU opponent's arcade AI
