@@ -17,7 +17,7 @@ generates `out/arc_ki1.c` / `out/arc_ki2.c` from your own data build, so the NRO
   holds a context's commands until a flush, so a flush goes every 16 draws (`&glflush=K`, 0: none) and the GPU works
   while three.js issues the rest: the Arcade Ladders closet on the Switch 13.5 to 15.6 fps (its picture's read waited
   16-18 ms for the GPU, now ~8). Its opening (~3.6 s in two frames) is mostly Mesa compiling ~20 programs in place, and
-  the toolchain's Mesa 20.1 keeps none between sessions. Built with a Switch Mesa 26 SDK (`MESA_SDK`, see Build), the compiled
+  the toolchain's Mesa 20.1 keeps none between sessions. With the Switch Mesa 26 SDK the build uses (see Build), the compiled
   programs are kept in `native/glcache` (at most 128 MB; `&glcache0`: not kept). Switch, the opening's two frames: 3.6 s
   before, 2.8 s the first time, 1.8 s once kept (958 + 387 ms on a second visit in one session); the closet's frames ~63 to
   ~55 ms; fights the same. `&gldriver=zink`: Zink on NVK (no faster here); `&glthread=1`: Mesa's GL thread (no change). The
@@ -112,10 +112,11 @@ the read and upload 2.74 to ~1.1 ms a frame with sweets out; Santa Jago on the S
 57.8-59.5 fps (KI2 Jago: 60). Stages whose picture is a 3D model show their preview picture, as fights here keep 2D stages.
 
 ## Build
-- Switch: `sh build.sh` (devkitA64, libnx, deko3d; set `DEVKITPRO`) -> `out/ki-port.nro`
-- Switch with Mesa 26: `MESA_SDK=<the SDK's portlibs/switch folder> sh build.sh`: the WebGL scenes' OpenGL ES from a Switch
-  Mesa 26 SDK (Gallium nvc0; Zink on NVK) in place of the toolchain's Mesa 20.1, with the shader cache above. The NRO is
-  ~25 MB in place of ~12. `elf_stubs.c` stands in for libelf, which only the SDK's Vulkan driver's CUDA module loader uses
+- Switch: `sh build.sh` (devkitA64, libnx, deko3d; set `DEVKITPRO`) -> `out/ki-port.nro`. The WebGL scenes' OpenGL ES comes
+  from a Switch Mesa 26 SDK (Gallium nvc0; Zink on NVK), with the shader cache above: `MESA_SDK=<the SDK's portlibs/switch
+  folder>`, by default `./mesa26` (a folder or link; ignored by git). The NRO is ~25 MB. `elf_stubs.c` stands in for libelf,
+  which only the SDK's Vulkan driver's CUDA module loader uses
+- Switch with the toolchain's Mesa 20.1 (no shader cache, ~12 MB): `MESA=20 sh build.sh`
 - PC test build: `sh pc.sh "<query>" <frames> <timeout>`
 
 ## Personal options

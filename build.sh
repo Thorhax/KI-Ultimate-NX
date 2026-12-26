@@ -11,11 +11,12 @@ K=../../pc/ki-ultimate; for g in ki1 ki2; do [ out/arc_$g.c -nt arcgen.js ] && [
   [ out/nx/arc_$g.o -nt out/arc_$g.c ] && [ out/nx/arc_$g.o -nt arc.h ] || $B/aarch64-none-elf-gcc $A -O2 -w -fno-strict-aliasing -D__SWITCH__ -I. -c out/arc_$g.c -o out/nx/arc_$g.o & done; wait
 for f in host.c audio.c mips.c arc.c net.c crypto.c gles.c gfx_deko.c third/quickjs/quickjs.c third/quickjs/dtoa.c third/quickjs/libregexp.c third/quickjs/libunicode.c; do o=out/nx/$(basename $f .c).o
   [ $o -nt $f ] && [ $o -nt gfx.h ] && [ $o -nt audio.h ] && [ $o -nt mips.h ] && [ $o -nt arc.h ] && [ $o -nt paint.h ] && [ $o -nt stage.h ] && [ $o -nt net.h ] && [ $o -nt crypto.h ] && [ $o -nt gles.h ] || $B/aarch64-none-elf-gcc $A -O3 -ffp-contract=off -w -Werror=implicit-function-declaration -Werror=incompatible-pointer-types -ffunction-sections -D__SWITCH__ -D_GNU_SOURCE -DQUICKJS_NG_BUILD -Ithird/quickjs -I. -I$DEVKITPRO/libnx/include -I$DEVKITPRO/portlibs/switch/include -c $f -o $o; done
-# MESA_SDK=<the portlibs/switch folder of a Switch Mesa 26 SDK>: the WebGL scenes' OpenGL ES from it (Gallium nvc0; Zink on NVK
-# with &gldriver=zink), which keeps compiled shaders in native/glcache between sessions, in place of the toolchain's Mesa 20.1 and
-# libdrm_nouveau. elf_stubs.c stands in for libelf, which only its Vulkan driver's CUDA module loader would use
+# The WebGL scenes' OpenGL ES comes from a Switch Mesa 26 SDK (Gallium nvc0; Zink on NVK with &gldriver=zink), which keeps
+# compiled shaders in native/glcache between sessions: MESA_SDK=<the SDK's portlibs/switch folder>, by default ./mesa26 (a
+# folder or link, ignored by git). MESA=20: the toolchain's Mesa 20.1 and libdrm_nouveau instead (no shader cache, an NRO half
+# the size). elf_stubs.c stands in for libelf, which only the SDK's Vulkan driver's CUDA module loader would use
 OBJ="out/nx/*.o"; GL="-lEGL -lGLESv2 -lglapi -ldrm_nouveau -lz -lstdc++ -lnx -lm"; ML=
-if [ -n "$MESA_SDK" ]; then M=$MESA_SDK; [ -f $M/include/EGL/egl.h ] && [ -f $M/lib/libEGL.a ] || { echo "MESA_SDK: no include/EGL/egl.h or lib/libEGL.a in $M"; exit 1; }; mkdir -p out/nx26
+if [ "$MESA" != 20 ]; then M=${MESA_SDK:-mesa26}; [ -f $M/include/EGL/egl.h ] && [ -f $M/lib/libEGL.a ] || { echo "no Mesa 26 SDK in $M (include/EGL/egl.h, lib/libEGL.a): set MESA_SDK=<its portlibs/switch folder>, or MESA=20 for the toolchain's Mesa 20.1"; exit 1; }; mkdir -p out/nx26
   [ out/nx26/gles.o -nt gles.c ] && [ out/nx26/gles.o -nt gles.h ] && [ out/nx26/gles.o -nt $M/lib/libEGL.a ] || $B/aarch64-none-elf-gcc $A -O3 -ffp-contract=off -w -Werror=implicit-function-declaration -ffunction-sections -D__SWITCH__ -D_GNU_SOURCE -DQUICKJS_NG_BUILD -Ithird/quickjs -I$M/include -I. -I$DEVKITPRO/libnx/include -I$DEVKITPRO/portlibs/switch/include -c gles.c -o out/nx26/gles.o
   [ out/nx26/elf_stubs.o -nt elf_stubs.c ] || $B/aarch64-none-elf-gcc $A -O2 -c elf_stubs.c -o out/nx26/elf_stubs.o
   [ out/nx26/libvulkan.a -nt $M/lib/libvulkan.a ] || { cp $M/lib/libvulkan.a out/nx26/libvulkan.a; $B/aarch64-none-elf-ranlib out/nx26/libvulkan.a; }
