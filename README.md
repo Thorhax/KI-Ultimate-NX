@@ -45,7 +45,8 @@ arcade code: the KI1 and KI2 programs in C are separate modules (`native/arc_ki1
   the arcade modules compiled with Clang and LLD built for WebAssembly (WASI, AArch64 only: `build-clang-wasm.sh`;
   `lib/wasi.js` runs them in workers), the
   icon drawn from the game's title logo, plus the port's release files (`make_release.py`: the NRO built with
-  `NOICON=1 ARCMOD=0`, the port's scripts and art, Mesa's shader cache made on a console with that NRO). Nothing is
+  `NOICON=1 ARCMOD=0`, the port's scripts and art, Mesa's shader cache made on a console with that NRO; `make_site.py
+  <folder>` then makes the page and those files a site of their own, for its own repository and GitHub Pages). Nothing is
   uploaded. `node installer/test/build-node.mjs <KI Ultimate folder> <out.zip>` runs the same build in Node, and
   `installer/test/serve.mjs` with `test/browser.html` in a browser without the folder picker. Checked: `game.pak`,
   `arcade.pak` and the disk images byte for byte the same as `pack.py`'s, the skies the same once unpacked, the
