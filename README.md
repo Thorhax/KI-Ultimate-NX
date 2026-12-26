@@ -57,7 +57,10 @@ generates `out/arc_ki1.c` / `out/arc_ki2.c` from your own data build, so the NRO
   full smoke 44 to 57.5 fps, the Helipad's light smoke 2.6 to 1.0 ms a frame (`?smokeold`)
 - title: the disclaimer after Start (1536 x 1024 under the stage's contrast filter) was resized and toned in one ~90 ms
   frame; an image's first large picture is now made on a decode worker (`nx.pictureAsync`) and drawn when it is back, 5
-  frames later on the Switch while it fades in (`?picnow`: in place)
+  frames later on the Switch while it fades in (`?picnow`: in place). A frame of ~80 ms stayed, ~4.5 s after Start: one
+  line of `native/log.txt`, written and flushed in place, waited for the SD card behind the reads of the arcade pack's
+  index. The log is now written by a thread of its own every 200 ms (and the rest as the port quits; `?synclog`: in place),
+  and the title runs at 60 fps after Start on the Switch
 - loading: the packs' reads, measured on the card (`nx.workStats()`, "packs"): each read costs ~2.3 ms before its first byte
   and the card serves one at a time, so the 256 KB blocks stay (`&pakblock=KB` tries others: smaller blocks read fewer bytes
   but more often, and take longer). Reading through several files at once, or on a thread of its own, left a fight's load

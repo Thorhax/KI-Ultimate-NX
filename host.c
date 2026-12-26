@@ -44,12 +44,55 @@ static int max_frames;
 static bool quit;
 
 // ---- log ----
-static FILE *logf_;
+// native/log.txt is written by a thread of its own: a line written and flushed in place waited for the SD card, which serves
+// one reader at a time, behind whatever the workers were reading (the disclaimer after Start: an ~80 ms frame on the Switch for
+// one line). say() only copies the line into logq_; log_thread writes what is there every 200 ms, and the rest at exit (a full
+// logq_ is written there and then, by the thread that filled it). Lines a crash cuts off are the last 200 ms at most.
+// ?synclog: written in place, as before
+static FILE *logf_; static char logq_[1 << 18]; static size_t logq_n; static volatile bool log_on;
+#ifdef __SWITCH__
+static Mutex log_m, log_w; static Thread log_th;
+#define LOG_LOCK mutexLock(&log_m)
+#define LOG_UNLOCK mutexUnlock(&log_m)
+#define LOGW_LOCK mutexLock(&log_w)
+#define LOGW_UNLOCK mutexUnlock(&log_w)
+#else
+static pthread_mutex_t log_m = PTHREAD_MUTEX_INITIALIZER, log_w = PTHREAD_MUTEX_INITIALIZER; static pthread_t log_th;
+#define LOG_LOCK pthread_mutex_lock(&log_m)
+#define LOG_UNLOCK pthread_mutex_unlock(&log_m)
+#define LOGW_LOCK pthread_mutex_lock(&log_w)
+#define LOGW_UNLOCK pthread_mutex_unlock(&log_w)
+#endif
+// log_w: one writer at a time, from taking the lines to their write, so they reach the file in order
+static void log_drain(void) { static char out[sizeof logq_]; size_t n; LOGW_LOCK; LOG_LOCK; n = logq_n; if (n) memcpy(out, logq_, n); logq_n = 0; LOG_UNLOCK;
+    if (n && logf_) { fwrite(out, 1, n, logf_); fflush(logf_); } LOGW_UNLOCK; }
+#ifdef __SWITCH__
+static void log_thread(void *a) { while (log_on) { svcSleepThread(200000000ull); log_drain(); } }
+#else
+static void *log_thread(void *a) { while (log_on) { usleep(200000); log_drain(); } return NULL; }
+#endif
 static void say(const char *f, ...) {
     char b[4096]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a);
     printf("%s\n", b); fflush(stdout);
-    if (logf_) { fprintf(logf_, "%s\n", b); fflush(logf_); }
+    if (!logf_) return; if (!log_on) { fprintf(logf_, "%s\n", b); fflush(logf_); return; }
+    size_t l = strlen(b); for (int tries = 0; tries < 2; tries++) { bool put = false; LOG_LOCK; if (logq_n + l + 1 <= sizeof logq_) { memcpy(logq_ + logq_n, b, l); logq_[logq_n + l] = '\n'; logq_n += l + 1; put = true; } LOG_UNLOCK;
+        if (put) return; log_drain(); }
+    LOGW_LOCK; fprintf(logf_, "%s\n", b); fflush(logf_); LOGW_UNLOCK;   // still no room (other threads filled it again): in place
 }
+static void log_start(void) { if (!logf_ || strstr(query, "synclog")) return; log_on = true;
+#ifdef __SWITCH__
+    mutexInit(&log_m); mutexInit(&log_w); if (R_FAILED(threadCreate(&log_th, log_thread, NULL, NULL, 0x8000, 0x3B, -2)) || R_FAILED(threadStart(&log_th))) log_on = false;
+#else
+    if (pthread_create(&log_th, NULL, log_thread, NULL)) log_on = false;
+#endif
+}
+static void log_stop(void) { if (!log_on) return; log_on = false;
+#ifdef __SWITCH__
+    threadWaitForExit(&log_th); threadClose(&log_th);
+#else
+    pthread_join(log_th, NULL);
+#endif
+    log_drain(); }
 static bool cap_on; static double cap_v, cap_r0;   // &capture: the game's clock leaves out the time spent recording (cap_step)
 static double real_ms(void) {
 #ifdef __SWITCH__
@@ -1234,7 +1277,7 @@ int main(int argc, char **argv) {
 #endif
     if (strstr(query, "&capture") || strstr(query, "&rec=")) { cap_v = cap_r0 = cap_a0 = real_ms(); cap_on = true; const char *q = strstr(query, "&capq="); if (q && atoi(q + 6) >= 50 && atoi(q + 6) <= 100) cap_q = atoi(q + 6); audio_lockstep(); }   // recording
     bool early = strstr(query, "bgearly"); if (early) qpre_start();   // the read-aheads: else once the shaders are read (the SD card serves one reader at a time)
-    char p[300]; full(p, sizeof p, "native/log.txt"); logf_ = fopen(p, "w"); gfx_init(W, H); say("start: graphics %.0f ms", now_ms() - t_main); if (!early) qpre_start(); audio_init(); pak_open(); say("start: sound and packs %.0f ms", now_ms() - t_main);
+    char p[300]; full(p, sizeof p, "native/log.txt"); logf_ = fopen(p, "w"); log_start(); gfx_init(W, H); say("start: graphics %.0f ms", now_ms() - t_main); if (!early) qpre_start(); audio_init(); pak_open(); say("start: sound and packs %.0f ms", now_ms() - t_main);
     { const char *q = strstr(query, "&rec="); if (q) { char nm[64]; snprintf(nm, sizeof nm, "%.*s", (int)strcspn(q + 5, "&"), q + 5); cap_start(nm); } }
 #ifdef __SWITCH__
     for (int i = 0; i < workers; i++) { threadCreate(&th[i], worker, NULL, NULL, 1 << 20, 0x2D, i % 2 + 1); threadStart(&th[i]); }
@@ -1254,7 +1297,7 @@ int main(int argc, char **argv) {
 #endif
     net_exit();   // the network's threads too (closed and joined)
     gles_exit();   // the WebGL canvases' GL (Mesa's threads joined)
-    audio_exit(); gfx_exit(); if (logf_) fclose(logf_);
+    audio_exit(); gfx_exit(); log_stop(); if (logf_) fclose(logf_);
 #ifdef __SWITCH__
     socketExit();
 #endif
