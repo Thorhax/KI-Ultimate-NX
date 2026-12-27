@@ -156,12 +156,21 @@ arcade code: the KI1 and KI2 programs in C are separate modules (`native/arc_ki1
   and marking them changed, so it chose their programs again twice a frame each: they now draw through two fixed copies
   (`?notwins`). The same picture at the same step each way. On the Switch the stage went from 4 fps to 28-36; the birds still
   take ~10 ms a frame there (three.js ~6, their animation ~2, the read ~2), without them it runs at 53-60
-- other fights at stock: the KI1 score lettering scan in C (`nx.scoreRows`, `?scorejs`), a stage's nearest camera view and a KI2
-  prop's camera projection looked up once per camera position, the KI2 skies' scroll offsets worked out once per speed,
+- other fights at stock: the KI1 score lettering scan in C (`nx.scoreRows`, `?scorejs`), a stage's nearest camera view looked
+  up once per camera position, the KI2 skies' scroll offsets worked out once per speed,
   opaque pictures sent up without the premultiply pass, the 15-bit colours turned into RGBA from one table. Seeded fights on
   8 stages: same hashes, the same pictures at the same step. Switch, one fight step and its drawing (each timed over
   1800 steps, in turn, one session): Glacius 22.2 to 20.0 ms, Spinal's Ship 22.0 to 21.0. That is still over a 60 fps frame (16.7 ms),
   so these stages take two steps a frame and show 30 fps (both steps fit, so the fight keeps its speed)
+- the KI2 fights at stock, next: each stage prop's point through its camera projection in C (host.c `kiProj`: the same
+  single-precision steps, 200,000 random points the same, `?kiprojjs`); the smoke props' movement and their per-step
+  counters in C on their 256 bytes (`ki2Move` / `ki2Vertical` / `ki2SmokeTail`: the same integer steps, 300,000 random
+  cases the same, `?ki2js`); the stage props' and particles' two-byte reads and their writes unrolled, the draw list's
+  fields read straight from the bytes, no key scan when no key is held, the page style's name conversions remembered.
+  Seeded fights on 9 stages: same hashes, the same pictures at the same step. Switch, stock clocks, one step and its
+  drawing, in turn: Glacius 19.9 to 18.0-18.2 ms (33 to 42-43 fps), the Jungle 19.8 to 18.5 (35 to 42), Spinal's Ship
+  21.0-23.4 to 19.7-20.0 (27-31 to 36-37). Still over 16.7 ms: at the stock 1020 MHz these stages don't hold 60 fps; at
+  1785 MHz they did
 - PC checks: `nx.shot()` saves the next frame as `js<n>.ppm` in `KI_SHOT_DIR`; `nx.workStats()` gives each job kind's time and
   the packs' reads
 - `pack.py`, `sky.py`, `bake.py` - build the game pack, KI2 skies and baked art

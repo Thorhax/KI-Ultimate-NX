@@ -514,6 +514,61 @@ static JSValue js_shares(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
 
 // ---- the page (js/page.js): pictures are premultiplied RGBA ----
 #define NUM(i) ({ double x_ = 0; JS_ToFloat64(c, &x_, v[i]); x_; })
+// kiProj(P f64[13], scale, x, z, y, out i32[3]): a KI2 stage prop's screen point (native-stage-props.js screen: p() then the bridge's
+// projector, native-stage3d-port-ki2-bridge.js; P holds the projector's pos[3], si, co, cp, sp, focal, zoom, cx, cy, near, limit as
+// it made them). Each step is one IEEE operation in double rounded to single precision, in the script's order, which is what
+// Math.fround around it gives (one double operation on single values, then rounded to single, is the single operation), so
+// the same x, y and depth; 0, 0, 0 where the script returns them. Built with -ffp-contract=off, as the whole port is
+#define FR(e) ((double)(float)(e))
+static double kround(double v) { double n = floor(v), f = v - n; if (f == 0.5) return fmod(n, 2) == 0 ? n : n + 1; if (v >= 0 && v < 0.5) return 0; return floor(v + 0.5); }
+static int32_t to_i32(double d) { if (!isfinite(d)) return 0; d = trunc(d); if (d >= -2147483648.0 && d <= 2147483647.0) return (int32_t)d; double m = fmod(d, 4294967296.0); if (m < 0) m += 4294967296.0; return (int32_t)(uint32_t)m; }
+static JSValue js_ki_proj(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
+    size_t pl, ol; const double *P = (const double *)bytes_of(c, v[0], &pl); int32_t *o = (int32_t *)bytes_of(c, v[5], &ol);
+    if (!P || !o || pl < 13 * sizeof(double) || ol < 3 * sizeof(int32_t)) return JS_FALSE;
+    const double s = NUM(1), x = NUM(2), z = NUM(3), y = NUM(4);
+    const double p0 = FR(FR(x) * s), p1 = FR(FR(FR(y) * s) + 3), p2 = FR(FR(z) * s);
+    const double si = P[3], co = P[4], cp = P[5], sp = P[6], focal = P[7], zoom = P[8], cx = P[9], cy = P[10], near = P[11], limit = P[12];
+    const double dx = FR(p0 - P[0]), dz = FR(p2 - P[2]), dy = FR(p1 - P[1]), fw = FR(FR(dx * si) + FR(dz * co)), depth = FR(FR(fw * cp) - FR(dy * sp));
+    o[0] = o[1] = o[2] = 0; if (depth < near) return JS_TRUE;
+    const double inv = FR(FR(focal / depth) * 65536), px = FR(FR(FR(FR(FR(dx * co) - FR(dz * si)) * inv) * zoom) + cx), py = FR(cy - FR(FR(FR(FR(fw * sp) + FR(dy * cp)) * inv) * zoom));
+    if (!(fabs(px) < limit && fabs(py) < limit) || inv < 0 || !(inv < limit)) return JS_TRUE;
+    o[0] = to_i32(kround(px)); o[1] = to_i32(kround(py)); o[2] = to_i32(kround(inv)); return JS_TRUE;
+}
+// ki2Move / ki2Vertical / ki2SmokeTail(fields u8[256][, clock]): a KI2 stage prop's move(), vertical() and the end of smoke() after
+// its animation (native-stage-actors-ki2.js), on its 256 field bytes: the script's integer steps (32-bit wrapping as Math.imul,
+// |0 and >> give them, bytes stored as its write() stores them), so the same bytes. false: not a 256-byte field array (the script
+// does it then)
+#define FR2(o) ((uint32_t)d[o] | (uint32_t)d[(o) + 1] << 8)
+#define FR4(o) ((uint32_t)d[o] | (uint32_t)d[(o) + 1] << 8 | (uint32_t)d[(o) + 2] << 16 | (uint32_t)d[(o) + 3] << 24)
+static void fw2(uint8_t *d, int o, uint32_t v) { d[o] = (uint8_t)v; d[o + 1] = (uint8_t)(v >> 8); }
+static void fw4(uint8_t *d, int o, uint32_t v) { d[o] = (uint8_t)v; d[o + 1] = (uint8_t)(v >> 8); d[o + 2] = (uint8_t)(v >> 16); d[o + 3] = (uint8_t)(v >> 24); }
+static int32_t s16_(uint32_t v) { return (int16_t)(uint16_t)v; }
+static int32_t imul_(int32_t a, int32_t b) { return (int32_t)((uint32_t)a * (uint32_t)b); }
+static uint8_t *fields_(JSContext *c, JSValueConst v) { size_t l; uint8_t *d = bytes_of(c, v, &l); return d && l == 256 ? d : NULL; }
+static JSValue js_ki2_move(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
+    uint8_t *d = fields_(c, v[0]); if (!d) return JS_FALSE;
+    int32_t rate = (int32_t)FR2(0x40), dist = s16_(FR2(0x7e)); if (!dist) dist = imul_((int32_t)FR2(0x84), rate) >> 8;
+    fw2(d, 0x7e, 0);
+    fw4(d, 4, FR4(4) + (uint32_t)(imul_(dist, s16_(FR2(0x7c))) >> 8));
+    fw4(d, 8, FR4(8) + (uint32_t)(imul_(dist, s16_(FR2(0x80))) >> 8));
+    int32_t r = (int32_t)FR2(0x84) - (imul_(rate, (int32_t)FR2(0x86)) >> 8); fw2(d, 0x84, (uint32_t)(r > 0 ? r : 0));
+    return JS_TRUE;
+}
+static JSValue js_ki2_vertical(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
+    uint8_t *d = fields_(c, v[0]); if (!d) return JS_FALSE;
+    int32_t rate = s16_(FR2(0x40)), vv = (int32_t)((uint32_t)(FR4(0x10) << 8) - (uint32_t)imul_(s16_(FR2(0x3c)), rate));
+    fw4(d, 0x10, (uint32_t)(vv >> 8));
+    int32_t sum = (int32_t)((FR4(12) << 8) + (uint32_t)(imul_(vv, rate) >> 8)); fw4(d, 12, (uint32_t)(sum >> 8));
+    return JS_TRUE;
+}
+static JSValue js_ki2_smoke_tail(JSContext *c, JSValueConst t, int n, JSValueConst *v) {
+    uint8_t *d = fields_(c, v[0]); if (!d) return JS_FALSE; int32_t clock = to_i32(NUM(1));
+    fw2(d, 0x5a, FR2(0x5a) + 128);
+    if (d[0xa0]) d[0xa0]--; else if (d[0x3a] && !(clock & d[0x3a])) d[0x97]++;
+    fw2(d, 0x58, FR2(0x58) + (uint32_t)s16_(FR2(0x38)));
+    if (!FR4(0x20)) memset(d, 0, 256);
+    return JS_TRUE;
+}
 // skyMask(pixels u16[76800], rgba[76800 * 4], W, LIM, horizon): native-stage-motion.js skyMask, in C (the stage sky's mask of each
 // camera view took longer than a frame on the Switch, so a Tiger Shrine fight ran at 5 fps for over a minute while they were made).
 // The same rules, the same pixels cleared: black patches above LIM joined to the top row, or tall slivers (>= 24 rows, >= 40 px,
@@ -1246,7 +1301,7 @@ static void game(void *arg) {
 #ifdef MEMTRACE
         , E("bigAllocs", js_big_allocs, 0)
 #endif
-        , E("hash", js_hash, 1), E("scoreRows", js_score_rows, 7), E("skyMask", js_sky_mask, 5), E("gcInfo", js_gc_info, 0), E("capture", js_capture, 2), E("shot", js_shot, 0), E("noise", js_noise, 1), E("bitmapBytes", js_bitmaps, 0), E("fill", js_fill, 11), E("blit", js_blit, 15), E("rgb555", js_rgb555, 2), E("alpha555", js_alpha555, 3), E("sprite", js_sprite, 15), E("stage2", js_stage2, 14), E("stage2Run", js_stage2_run, 0), E("skyTiles", js_sky_tiles, 3), E("skyRows", js_sky_rows, 7), E("project1", js_project1, 3), E("stage1", js_stage1, 9), E("stage1Run", js_stage1_run, 0), E("skyLayer", js_sky_layer, 7), E("skyPatch", js_sky_patch, 3), E("tint", js_tint, 2), E("cloud", js_cloud, 10), E("panorama", js_panorama, 5), E("overlay", js_overlay, 4), E("canyon", js_canyon, 5), E("canyonWide", js_canyon_wide, 8), E("springs", js_springs, 5), E("gc", js_gc, 0), E("skyPlan", js_sky_plan, 8), E("planDecode", js_plan_decode, 4), E("beamRow", js_beam_row, 5), E("box", js_box, 1), E("boxPixels", js_box_pixels, 6), E("used", js_used, 1), E("quadVerts", js_quad_verts, 14), E("quadRun", js_quad_run, 8), E("motion", js_motion, 3), E("shares", js_shares, 5), E("soundDecode", js_sound_decode, 2), E("soundPitch", js_sound_pitch, 3), E("soundPeek", js_sound_peek, 3), E("play", js_play, 9), E("gain", js_gain, 3), E("stop", js_stop, 1), E("ended", js_ended, 0), E("atime", js_atime, 0), E("voices", js_voices, 0), E("font", js_font, 1), E("glyphs", js_text_shape, 6), E("ink", js_ink, 10), E("unmultiply", js_unmultiply, 2), E("mips", js_mips, 9), E("arc", js_arc, 6), E("arcBlocks", js_arc_blocks, 1), E("differ", js_differ, 2), E("shape", js_shape, 7), E("dashes", js_dashes, 18), E("polygon", js_polygon, 4), E("side", js_side, 8), E("picture", js_picture, 12), E("pictureAsync", js_picture_async, 10), E("inflateAsync", js_inflate_async, 5), E("stain", js_stain, 13), E("alpha", js_alpha, 1), E("feather", js_feather, 5), E("rle3", js_rle3, 3), E("weather2", js_weather2, 10), E("readAsync", js_read_async, 4), E("gunzipAsync", js_gunzip_async, 2), E("saveGz", js_save_gz, 3), E("ki1Rows", js_ki1_rows, 5), E("ki2Draw", js_ki2_draw, 5), E("workStats", js_work_stats, 0), E("cloudShift", js_cloud_shift, 4), E("tone", js_tone, 2), E("texture", js_texture, 4), E("backdrop", js_backdrop, 5), E("quad", js_quad, 13), E("quads", js_quads, 6), E("path", js_path, 9), E("pour", js_pour, 13), E("clip", js_clip, 8), E("layer", js_layer, 6), E("cut", js_cut, 6), E("fire", js_fire, 6), E("base64", js_base64, 1), E("grain", js_grain, 3), E("sky", js_sky, 11), E("blur", js_blur, 4), E("warp", js_warp, 13)};
+        , E("hash", js_hash, 1), E("scoreRows", js_score_rows, 7), E("skyMask", js_sky_mask, 5), E("kiProj", js_ki_proj, 6), E("ki2Move", js_ki2_move, 1), E("ki2Vertical", js_ki2_vertical, 1), E("ki2SmokeTail", js_ki2_smoke_tail, 2), E("gcInfo", js_gc_info, 0), E("capture", js_capture, 2), E("shot", js_shot, 0), E("noise", js_noise, 1), E("bitmapBytes", js_bitmaps, 0), E("fill", js_fill, 11), E("blit", js_blit, 15), E("rgb555", js_rgb555, 2), E("alpha555", js_alpha555, 3), E("sprite", js_sprite, 15), E("stage2", js_stage2, 14), E("stage2Run", js_stage2_run, 0), E("skyTiles", js_sky_tiles, 3), E("skyRows", js_sky_rows, 7), E("project1", js_project1, 3), E("stage1", js_stage1, 9), E("stage1Run", js_stage1_run, 0), E("skyLayer", js_sky_layer, 7), E("skyPatch", js_sky_patch, 3), E("tint", js_tint, 2), E("cloud", js_cloud, 10), E("panorama", js_panorama, 5), E("overlay", js_overlay, 4), E("canyon", js_canyon, 5), E("canyonWide", js_canyon_wide, 8), E("springs", js_springs, 5), E("gc", js_gc, 0), E("skyPlan", js_sky_plan, 8), E("planDecode", js_plan_decode, 4), E("beamRow", js_beam_row, 5), E("box", js_box, 1), E("boxPixels", js_box_pixels, 6), E("used", js_used, 1), E("quadVerts", js_quad_verts, 14), E("quadRun", js_quad_run, 8), E("motion", js_motion, 3), E("shares", js_shares, 5), E("soundDecode", js_sound_decode, 2), E("soundPitch", js_sound_pitch, 3), E("soundPeek", js_sound_peek, 3), E("play", js_play, 9), E("gain", js_gain, 3), E("stop", js_stop, 1), E("ended", js_ended, 0), E("atime", js_atime, 0), E("voices", js_voices, 0), E("font", js_font, 1), E("glyphs", js_text_shape, 6), E("ink", js_ink, 10), E("unmultiply", js_unmultiply, 2), E("mips", js_mips, 9), E("arc", js_arc, 6), E("arcBlocks", js_arc_blocks, 1), E("differ", js_differ, 2), E("shape", js_shape, 7), E("dashes", js_dashes, 18), E("polygon", js_polygon, 4), E("side", js_side, 8), E("picture", js_picture, 12), E("pictureAsync", js_picture_async, 10), E("inflateAsync", js_inflate_async, 5), E("stain", js_stain, 13), E("alpha", js_alpha, 1), E("feather", js_feather, 5), E("rle3", js_rle3, 3), E("weather2", js_weather2, 10), E("readAsync", js_read_async, 4), E("gunzipAsync", js_gunzip_async, 2), E("saveGz", js_save_gz, 3), E("ki1Rows", js_ki1_rows, 5), E("ki2Draw", js_ki2_draw, 5), E("workStats", js_work_stats, 0), E("cloudShift", js_cloud_shift, 4), E("tone", js_tone, 2), E("texture", js_texture, 4), E("backdrop", js_backdrop, 5), E("quad", js_quad, 13), E("quads", js_quads, 6), E("path", js_path, 9), E("pour", js_pour, 13), E("clip", js_clip, 8), E("layer", js_layer, 6), E("cut", js_cut, 6), E("fire", js_fire, 6), E("base64", js_base64, 1), E("grain", js_grain, 3), E("sky", js_sky, 11), E("blur", js_blur, 4), E("warp", js_warp, 13)};
     JS_SetPropertyFunctionList(c, x, fns, sizeof fns / sizeof *fns);
 #ifdef __SWITCH__
     // Mesa's options, before its first context (a Mesa with a shader cache, such as the Switch Mesa 26 SDK, keeps the
