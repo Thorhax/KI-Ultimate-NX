@@ -8,6 +8,22 @@ its pages, and deko3d draws at 720p. Hot loops (software stages, Direct Stream a
 arcade code: the KI1 and KI2 programs in C are separate modules (`native/arc_ki1.bin`, `native/arc_ki2.bin`) that
 `build.sh` makes from your own data build, and that the installer (`installer/`) makes in the player's browser.
 
+## CPU clock: overclock to 1581 MHz for 60 fps
+At the Switch's stock CPU clock (1020 MHz) every fight plays at full game speed, but not every stage holds 60 fps:
+the heaviest ones (KI2's Glacius, Jungle and Spinal's Ship, KI1's Tiger Shrine) run at about 30-45 fps there, which
+the port can't fix in software alone. **For a steady 60 fps on every stage, overclock the CPU to 1581 MHz** (for
+example with sys-clk). Measured on a docked Switch (first model) with the GPU at 768 MHz and the memory at 1862 MHz,
+seeded CPU-v-CPU fights, average fps over each fight:
+
+| CPU | Heaviest four stages | Every other stage |
+|---|---|---|
+| 1020 MHz (stock) | ~30-45 fps | KI1 51-58, KI2 up to 56 |
+| 1428 MHz | 57-59 fps | not fully tested |
+| 1581 MHz | 59.0-59.7 fps | 59.9-60.1 fps (all 26) |
+
+At 1581 MHz the heaviest stages still have a few short dips in their busiest moments. With the memory at its stock
+1600 MHz, or in handheld mode, results may be a little lower (not measured).
+
 ## Layout
 - `host.c` - QuickJS host, packs, compiled-script cache (`native/qbc.bin`), timing, input, sound glue
 - `crypto.c` - SHA-256 and P-256 signing for the game's `crypto.subtle` (leaderboard and rift result signatures): mbedTLS on the Switch, OpenSSL on the PC
