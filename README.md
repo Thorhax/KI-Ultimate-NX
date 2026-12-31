@@ -192,6 +192,7 @@ At 1581 MHz the heaviest stages still have a few short dips in their busiest mom
 - `pack.py`, `sky.py`, `bake.py` - build the game pack, KI2 skies and baked art
 - `rig/`, `sync.py`, `go.sh`, `quit.sh` - dev-console scripts (FTP login is read from a separate rig.env, never stored here)
 - `third/` - QuickJS-ng (MIT), stb_image / stb_truetype / stb_vorbis (public domain / MIT), dr_wav / dr_flac / dr_mp3 (public domain / MIT-0)
+- `thorhax_intro/` - the short Thorhax video at startup (the game loads behind it; any button skips it after 3 s), played with pl_mpeg (MIT)
 
 ## Custom fighters and stages
 The game's custom packs work as on the PC: each folder of `switch/ki-ultimate/Custom Characters and Stages/` that holds a
@@ -226,7 +227,8 @@ rift results are sent. Public builds have normal progression.
 ## Third-party code linked
 QuickJS-ng (MIT), stb (public domain / MIT), dr_libs (public domain / MIT-0), libwebp (BSD-3-Clause), libopus
 (BSD-3-Clause); in the Switch build also libnx (ISC), deko3d (zlib), Mesa (MIT; EGL / OpenGL ES with its nouveau
-driver and libdrm_nouveau), mbedTLS (Apache-2.0), libjpeg-turbo (BSD-3-Clause / IJG, recording mode) and zlib (zlib);
+driver and libdrm_nouveau), mbedTLS (Apache-2.0), libjpeg-turbo (BSD-3-Clause / IJG, recording mode), zlib (zlib) and
+pl_mpeg (MIT, the startup intro's video);
 in the Mesa 26 build Mesa 26 (MIT) with its util libraries, BLAKE3 (CC0 / Apache-2.0), Expat (MIT) and Zstandard
 (BSD-3-Clause) in place of Mesa 20.1 and libdrm_nouveau; in the PC test build OpenSSL (Apache-2.0) and the system's EGL /
 OpenGL ES. The installer page runs Clang and LLD from LLVM (Apache-2.0 WITH LLVM-exception) built for WebAssembly after

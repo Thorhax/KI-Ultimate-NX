@@ -59,7 +59,13 @@ static void submit(void) {
 static void more(void) { submit(); dkQueueWaitIdle(queue); start(); st.stalls++; }   // out of room mid-frame (loading): finish what there is, go on
 double gfx_waited;   // ms spent waiting for the display or the GPU, taken off the script time in host.c
 static double ms(void) { return armTicksToNs(armGetSystemTick()) / 1e6; }
-static void need_target(void) { if (slot < 0) { double t = ms(); slot = dkQueueAcquireImage(queue, chain); gfx_waited += ms() - t; } }
+static const DkImage *fb_list[FB];
+// the swapchain takes the window, which is the Thorhax intro's while it plays (host.c): made by gfx_window, and at the
+// latest by the first thing that needs the screen, which waits for the intro first (gfx_before_window)
+void (*gfx_before_window)(void); bool gfx_defer_window; static bool clear_first;
+void gfx_window(void) { if (chain) return; if (gfx_before_window) gfx_before_window(); clear_first = true;
+    nwindowSetDimensions(nwindowGetDefault(), W, H); DkSwapchainMaker sm; dkSwapchainMakerDefaults(&sm, dev, nwindowGetDefault(), fb_list, FB); chain = dkSwapchainCreate(&sm); }
+static void need_target(void) { if (slot < 0) { if (!chain) gfx_window(); double t = ms(); slot = dkQueueAcquireImage(queue, chain); gfx_waited += ms() - t; } }
 static void bind(void) {
     if (bound) return; need_target(); bound = true; have_u = have_s = false; last_t[0] = last_t[1] = -1;
     DkImageView v; dkImageViewDefaults(&v, &fb[slot]); const DkImageView *pv = &v; dkCmdBufBindRenderTargets(C, &pv, 1, NULL);
@@ -70,6 +76,7 @@ static void bind(void) {
     DkColorState cs; dkColorStateDefaults(&cs); dkColorStateSetBlendEnable(&cs, 0, true); dkCmdBufBindColorState(C, &cs); DkColorWriteState cw; dkColorWriteStateDefaults(&cw); dkCmdBufBindColorWriteState(C, &cw);
     DkGpuAddr d = dkMemBlockGetGpuAddr(desc_mem); dkCmdBufBindImageDescriptorSet(C, d, MAX_TEX); dkCmdBufBindSamplerDescriptorSet(C, dkMemBlockGetGpuAddr(samp_mem), 2);
     DkGpuAddr u = dkMemBlockGetGpuAddr(ubo_mem); dkCmdBufBindUniformBuffer(C, DkStage_Vertex, 0, u, UBO); dkCmdBufBindUniformBuffer(C, DkStage_Fragment, 0, u, UBO);
+    if (clear_first) { clear_first = false; DkScissor s = {0, 0, W, H}; dkCmdBufSetScissors(C, 0, &s, 1); dkCmdBufClearColorFloat(C, 0, DkColorMask_RGBA, 0, 0, 0, 1); }   // the first picture after the intro: as gfx_init's gfx_clear
     static const DkVtxAttribState at[4] = {{0, 0, 0, DkVtxAttribSize_2x32, DkVtxAttribType_Float, 0}, {0, 0, 8, DkVtxAttribSize_2x32, DkVtxAttribType_Float, 0}, {0, 0, 16, DkVtxAttribSize_4x32, DkVtxAttribType_Float, 0}, {0, 0, 32, DkVtxAttribSize_4x32, DkVtxAttribType_Float, 0}};
     static const DkVtxBufferState vb = {GFX_FLOATS * 4, 0}; dkCmdBufBindVtxAttribState(C, at, 4); dkCmdBufBindVtxBufferState(C, &vb, 1);
 }
@@ -82,21 +89,20 @@ void gfx_init(int w, int h) {
 #endif
     DkImageLayoutMaker lm; dkImageLayoutMakerDefaults(&lm, dev); lm.flags = DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_Usage2DEngine | DkImageFlags_HwCompression; lm.format = DkImageFormat_RGBA8_Unorm; lm.dimensions[0] = W; lm.dimensions[1] = H;
     DkImageLayout l; dkImageLayoutInitialize(&l, &lm); uint32_t al = dkImageLayoutGetAlignment(&l), sz = (dkImageLayoutGetSize(&l) + al - 1) & ~(al - 1); fb_mem = mem(sz * FB, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image);
-    const DkImage *pi[FB]; for (int i = 0; i < FB; i++) { dkImageInitialize(&fb[i], &l, fb_mem, i * sz); pi[i] = &fb[i]; }
-    nwindowSetDimensions(nwindowGetDefault(), W, H); DkSwapchainMaker sm; dkSwapchainMakerDefaults(&sm, dev, nwindowGetDefault(), pi, FB); chain = dkSwapchainCreate(&sm);
+    for (int i = 0; i < FB; i++) { dkImageInitialize(&fb[i], &l, fb_mem, i * sz); fb_list[i] = &fb[i]; }
     DkQueueMaker qm; dkQueueMakerDefaults(&qm, dev); qm.flags = DkQueueFlags_Graphics; queue = dkQueueCreate(&qm);
     code_mem = mem(1 << 20, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code); uint32_t at = 0; shader(&vs, "sprite_vert.dksh", &at); shader(&fs, "sprite_frag.dksh", &at);
     desc_mem = mem(MAX_TEX * sizeof(DkImageDescriptor), CPU_MEM); samp_mem = mem(4096, CPU_MEM); ubo_mem = mem(4096, DkMemBlockFlags_GpuCached | DkMemBlockFlags_CpuUncached);
     for (int i = 0; i < 2; i++) { DkSampler s; dkSamplerDefaults(&s); s.minFilter = s.magFilter = i ? DkFilter_Linear : DkFilter_Nearest; s.wrapMode[0] = s.wrapMode[1] = DkWrapMode_ClampToEdge; dkSamplerDescriptorInitialize((DkSamplerDescriptor *)dkMemBlockGetCpuAddr(samp_mem) + i, &s); }
     for (int i = 0; i < FRAMES; i++) { DkCmdBufMaker cm; dkCmdBufMakerDefaults(&cm, dev); fr[i].cmd = dkCmdBufCreate(&cm); fr[i].cmd_mem = mem(CMD, CPU_MEM); fr[i].staging = mem(STAGING, CPU_MEM); fr[i].verts = mem(VERTS, CPU_MEM); }
-    dkCmdBufAddMemory(C, fr[0].cmd_mem, 0, CMD); gfx_clear();
+    dkCmdBufAddMemory(C, fr[0].cmd_mem, 0, CMD); if (!gfx_defer_window) gfx_clear();   // deferred: the first bind clears instead
 }
 void gfx_capture_free(void);
 void gfx_exit(void) { dkQueueWaitIdle(queue); gfx_capture_free();
 #ifdef GPU_TRACE
     dkMemBlockDestroy(rep_mem); if (back) dkMemBlockDestroy(back);   // uncached memory not given back slows down the next program
 #endif
-    dkSwapchainDestroy(chain); dkQueueDestroy(queue); for (int i = 0; i < FRAMES; i++) { dkCmdBufDestroy(fr[i].cmd); dkMemBlockDestroy(fr[i].cmd_mem); dkMemBlockDestroy(fr[i].staging); dkMemBlockDestroy(fr[i].verts); }
+    if (chain) dkSwapchainDestroy(chain); dkQueueDestroy(queue); for (int i = 0; i < FRAMES; i++) { dkCmdBufDestroy(fr[i].cmd); dkMemBlockDestroy(fr[i].cmd_mem); dkMemBlockDestroy(fr[i].staging); dkMemBlockDestroy(fr[i].verts); }
     for (int i = 0; i < block_n; i++) dkMemBlockDestroy(blocks[i].mem); dkMemBlockDestroy(fb_mem); dkMemBlockDestroy(code_mem); dkMemBlockDestroy(desc_mem); dkMemBlockDestroy(samp_mem); dkMemBlockDestroy(ubo_mem); dkDeviceDestroy(dev); romfsExit(); }
 
 // ---- textures ----

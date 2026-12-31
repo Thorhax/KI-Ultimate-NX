@@ -34,6 +34,7 @@ void arc_exit(void); int arc_abi(void); JSValue js_arc(JSContext *c, JSValueCons
 #include <zlib.h>   // gunzip / inflate: some 3x faster than stb's decoder
 #ifdef __SWITCH__
 #include <switch.h>
+#include "thorhax_intro/thorhax_intro.h"
 #else
 #include <pthread.h>
 #endif
@@ -52,6 +53,7 @@ static bool quit;
 __attribute__((used)) static const char nx_release_tag[] = "KIU-NX-RELEASE=" NX_STR(NX_RELEASE) ";";
 static char self_nro[512] = "sdmc:/switch/ki-ultimate/ki-port.nro";   // this program's NRO: argv[0] on the Switch
 static bool relaunch_;   // nx.relaunch(): quit, then hbloader starts this NRO again (location.reload; update.js after an update)
+static bool intro_on, intro_wait_up;   // the Thorhax intro plays (thorhax_intro/); afterwards, no buttons until all are up
 
 // ---- log ----
 // native/log.txt is written by a thread of its own: a line written and flushed in place waited for the SD card, which serves
@@ -1319,6 +1321,7 @@ static void game(void *arg) {
 #ifdef __SWITCH__
     PadState pad, pad2; padConfigureInput(2, HidNpadStyleSet_NpadStandard); padInitializeDefault(&pad); padInitialize(&pad2, HidNpadIdType_No2); hidInitializeTouchScreen();   // player 1: controller 1 or handheld; player 2: controller 2
     static Thread in_th; input_run = true; bool in_ok = R_SUCCEEDED(threadCreate(&in_th, input_thread, NULL, NULL, 0x4000, 0x2B, 2)); if (in_ok) threadStart(&in_th);
+    gfx_window();   // the screen: after the Thorhax intro, which the game waits for here, just before its first frame (intro_hold)
 #endif
     while (!quit) {
 #ifdef __SWITCH__
@@ -1329,6 +1332,7 @@ static void game(void *arg) {
             {HidNpadButton_Minus, 8}, {HidNpadButton_Plus, 9}, {HidNpadButton_StickL, 10}, {HidNpadButton_StickR, 11}, {HidNpadButton_Up, 12}, {HidNpadButton_Down, 13}, {HidNpadButton_Left, 14}, {HidNpadButton_Right, 15}};
         for (size_t i = 0; i < sizeof map / sizeof *map; i++) { if (k & map[i].nx) pad_word |= 1u << map[i].b; if (k2 & map[i].nx) pad_word2 |= 1u << map[i].b; }
         for (int i = 0; i < 2; i++) { HidAnalogStickState s = padGetStickPos(&pad, i); stick[i * 2] = s.x / 32767.f; stick[i * 2 + 1] = -s.y / 32767.f; s = padGetStickPos(&pad2, i); stick2[i * 2] = s.x / 32767.f; stick2[i * 2 + 1] = -s.y / 32767.f; }
+        if (intro_wait_up) { if (!((padGetButtons(&pad) | padGetButtons(&pad2)) & 0xFFFF)) intro_wait_up = false; k = k2 = 0; }   // the button that ended the intro: not the game's
         pad2_on = padIsConnected(&pad2);
         { HidTouchScreenState ts; touch_n = 0; if (hidGetTouchScreenStates(&ts, 1) && ts.count > 0) { touch_n = ts.count > 4 ? 4 : ts.count; for (int i = 0; i < touch_n; i++) { touch_id[i] = ts.touches[i].finger_id; touch_xy[2 * i] = (float)ts.touches[i].x; touch_xy[2 * i + 1] = (float)ts.touches[i].y; } } }
         if ((k & (HidNpadButton_Plus | HidNpadButton_Minus)) == (HidNpadButton_Plus | HidNpadButton_Minus) && (k & HidNpadButton_L) && (k & HidNpadButton_R)) break;   // L + R + Plus + Minus leaves
@@ -1418,6 +1422,17 @@ static void update_swap(void) {
         printf("update: %s\n", why); }
     else printf("update: %d files put in place\n", n);
     free(e); }
+#ifdef __SWITCH__
+void ki_say(const char *f, ...) { char b[1024]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a); say("%s", b); }   // the intro's log lines
+// The Thorhax intro (thorhax_intro/README.md): the game waits here, just before its first frame (or whatever first needs the
+// screen: gfx_before_window), until it ends; then the window and the sound are the game's. Closing the software from the
+// HOME menu meanwhile ends it.
+static void intro_hold(void) {
+    if (!intro_on) return; intro_on = false; double t = now_ms();
+    while (thorhax_intro_playing()) { if (!appletMainLoop()) { quit = true; break; } svcSleepThread(5000000); }
+    thorhax_intro_finish(); audio_init(); intro_wait_up = true; say("start: intro over, the game waited %.0f ms for it", now_ms() - t);
+}
+#endif
 int main(int argc, char **argv) {
     t_main = now_ms();
 #ifdef __SWITCH__
@@ -1431,11 +1446,21 @@ int main(int argc, char **argv) {
     bool early = strstr(query, "bgearly"); if (early) qpre_start();   // the read-aheads: else once the shaders are read (the SD card serves one reader at a time)
     { char a[300]; full(a, sizeof a, "native/update/apply.txt"); remove(a); }   // one left by a run that never got to its exit: not applied now
     gfx_tall_tiles = strstr(query, "&tiles16");
-    char p[300]; full(p, sizeof p, "native/log.txt"); logf_ = fopen(p, "w"); log_start(); gfx_init(W, H); say("start: graphics %.0f ms", now_ms() - t_main); if (!early) qpre_start(); audio_init(); pak_open(); say("start: sound and packs %.0f ms", now_ms() - t_main);
+    char p[300]; full(p, sizeof p, "native/log.txt"); logf_ = fopen(p, "w"); log_start();
+#ifdef __SWITCH__
+    {   // the Thorhax intro, while everything up to the game's first frame loads. Not in recordings, nor when the port starts
+        // itself again (nx.relaunch: an update, the game's reload); intro_off.txt in the game folder or nointro in the query: test runs
+        full(p, sizeof p, "intro_off.txt"); FILE *f = fopen(p, "r"); if (f) fclose(f);
+        bool again = argc > 1 && !strcmp(argv[argc - 1], "nointro"); intro_on = !f && !cap_on && !again && !strstr(query, "nointro");
+        if (intro_on) { padConfigureInput(2, HidNpadStyleSet_NpadStandard); nwindowGetDefault(); thorhax_intro_start(); gfx_defer_window = true; gfx_before_window = intro_hold; }
+        else say("start: no intro (%s)", f ? "intro_off.txt" : cap_on ? "recording" : again ? "started again" : "query"); }
+#endif
+    gfx_init(W, H); say("start: graphics %.0f ms", now_ms() - t_main); if (!early) qpre_start(); if (!intro_on) audio_init(); pak_open(); say("start: sound and packs %.0f ms", now_ms() - t_main);
     { const char *q = strstr(query, "&rec="); if (q) { char nm[64]; snprintf(nm, sizeof nm, "%.*s", (int)strcspn(q + 5, "&"), q + 5); cap_start(nm); } }
 #ifdef __SWITCH__
     for (int i = 0; i < workers; i++) { threadCreate(&th[i], worker, NULL, NULL, 1 << 20, 0x2D, i % 2 + 1); threadStart(&th[i]); }
     static Thread m; threadCreate(&m, game, NULL, NULL, 8 << 20, 0x2C, 0); threadStart(&m); threadWaitForExit(&m); threadClose(&m);
+    thorhax_intro_finish();   // still playing if the game ended before its first frame: stopped, and its threads gone before the NRO is
 #else
     for (int i = 0; i < workers; i++) pthread_create(&th[i], NULL, worker, NULL); game(NULL);
 #endif
@@ -1455,7 +1480,7 @@ int main(int argc, char **argv) {
     audio_exit(); gfx_exit(); log_stop(); if (logf_) fclose(logf_);
     update_swap();   // after gfx_exit: the NRO's RomFS is closed
 #ifdef __SWITCH__
-    if (relaunch_ && envHasNextLoad()) envSetNextLoad(self_nro, self_nro);   // hbloader starts it again after this exits
+    if (relaunch_ && envHasNextLoad()) { static char again[600]; snprintf(again, sizeof again, "%s nointro", self_nro); envSetNextLoad(self_nro, again); }   // hbloader starts it again after this exits (without the intro)
     socketExit();
 #endif
     return relaunch_ ? 3 : 0;   // the PC build: 3 asks the test script to start it again

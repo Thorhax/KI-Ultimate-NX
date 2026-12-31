@@ -18,6 +18,10 @@ if [ "$ARCMOD" != 0 ]; then mkdir -p out/mod; for g in ki1 ki2; do (
     ${LLD:-ld.lld} -shared --hash-style=sysv -z norelro -z max-page-size=4096 -o out/mod/arc_$g.so out/mod/arc_$g.o && node arcmod.js out/mod/arc_$g.so $g out/arc_$g.bin; } ) & done; fi
 for f in host.c audio.c mips.c arc.c net.c crypto.c gles.c gfx_deko.c third/quickjs/quickjs.c third/quickjs/dtoa.c third/quickjs/libregexp.c third/quickjs/libunicode.c; do o=out/nx/$(basename $f .c).o
   [ $o -nt $f ] && [ $o -nt gfx.h ] && [ $o -nt audio.h ] && [ $o -nt mips.h ] && [ $o -nt arc.h ] && [ $o -nt paint.h ] && [ $o -nt stage.h ] && [ $o -nt net.h ] && [ $o -nt crypto.h ] && [ $o -nt gles.h ] || $B/aarch64-none-elf-gcc $A -O3 -ffp-contract=off -w -Werror=implicit-function-declaration -Werror=incompatible-pointer-types -ffunction-sections -D__SWITCH__ -D_GNU_SOURCE -DQUICKJS_NG_BUILD ${NX_RELEASE:+-DNX_RELEASE=$NX_RELEASE} -Ithird/quickjs -I. -I$DEVKITPRO/libnx/include -I$DEVKITPRO/portlibs/switch/include -c $f -o $o; done
+# The Thorhax intro (thorhax_intro/README.md): its video and sound are linked in with .incbin from that folder
+for f in thorhax_intro pl_mpeg_impl; do o=out/nx/$f.o
+  [ $o -nt thorhax_intro/$f.cpp ] && [ $o -nt thorhax_intro/thorhax_intro.h ] && [ $o -nt thorhax_intro/thorhax_intro.mpg ] && [ $o -nt thorhax_intro/thorhax_intro.pcm ] ||
+    $B/aarch64-none-elf-g++ $A -O2 -std=c++17 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -w -D__SWITCH__ -I$DEVKITPRO/libnx/include -DTHORHAX_INTRO_DIR="\"$PWD/thorhax_intro\"" -c thorhax_intro/$f.cpp -o $o; done
 # The WebGL scenes' OpenGL ES comes from a Switch Mesa 26 SDK (Gallium nvc0; Zink on NVK with &gldriver=zink), which keeps
 # compiled shaders in native/glcache between sessions: MESA_SDK=<the SDK's portlibs/switch folder>, by default ./mesa26 (a
 # folder or link, ignored by git). MESA=20: the toolchain's Mesa 20.1 and libdrm_nouveau instead (no shader cache, an NRO half

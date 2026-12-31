@@ -13,7 +13,7 @@ What the page downloads besides its own scripts:
 - ki-port.nro: the port. Linked into it: QuickJS-ng (MIT), stb (public domain / MIT), dr_libs (public domain /
   MIT-0), libwebp (BSD-3-Clause), libopus (BSD-3-Clause), libnx (ISC), deko3d (zlib), Mesa 26 (MIT) with its util
   libraries, BLAKE3 (CC0 / Apache 2.0), Expat (MIT), Zstandard (BSD-3-Clause), mbedTLS (Apache 2.0),
-  libjpeg-turbo (BSD-3-Clause / IJG) and zlib (zlib).
+  libjpeg-turbo (BSD-3-Clause / IJG), zlib (zlib) and pl_mpeg (MIT, Dominic Szablewski; plays the Thorhax intro).
 - native/glcache: Mesa's shader cache (compiled GPU programs of the port's 3D scenes, made with the NRO above).
 
 The Windows setup program (KI Ultimate NX Setup.exe, windows/Setup.cs) downloads the same files (listed in

@@ -14,6 +14,9 @@ typedef struct { int src, dst; bool subtract; bool scissor; int sx, sy, sw, sh; 
 extern bool gfx_tall_tiles;   // deko3d's own tile heights (up to 16 GOBs, 128 rows), not the tightest fit (&tiles16)
 void gfx_init(int w, int h);
 void gfx_exit(void);
+// the screen after the Thorhax intro (Switch): with gfx_defer_window set before gfx_init, the swapchain is made by gfx_window(),
+// or by the first thing that needs the screen; gfx_before_window, when set, is called first (it waits for the intro to end)
+extern bool gfx_defer_window; extern void (*gfx_before_window)(void); void gfx_window(void);
 int  gfx_tex_new(void);
 void gfx_tex_image(int t, int w, int h, const uint8_t *rgba);          // NULL: storage only
 void gfx_tex_sub(int t, int w, int h, const uint8_t *rgba);
