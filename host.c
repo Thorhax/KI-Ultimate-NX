@@ -46,7 +46,7 @@ static bool quit;
 // the port's own release number, one more for each release (Options › Updates; installer/make_release.py reads it from the NRO)
 // NX_RELEASE=<n> sh build.sh (with host.c touched) makes a test build of another number
 #ifndef NX_RELEASE
-#define NX_RELEASE 1
+#define NX_RELEASE 2
 #endif
 #define NX_STR_(x) #x
 #define NX_STR(x) NX_STR_(x)
