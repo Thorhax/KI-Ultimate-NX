@@ -637,6 +637,7 @@ namespace KIUltimateNXSetup
             this.checkSig = checkSig; this.work = work;
             Text = "KI Ultimate NX Setup"; ClientSize = new Size(760, 540); FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen; Font = new Font("Segoe UI", 9f);
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }   // the title bar: the program's own icon (icon.ico)
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
             Panel head = new Panel { BackColor = Dark }; head.SetBounds(0, 0, 760, 66); Controls.Add(head);

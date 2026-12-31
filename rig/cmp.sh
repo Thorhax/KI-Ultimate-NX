@@ -1,6 +1,6 @@
 #!/bin/sh
 # cmp.sh <name> <expression> <frames> : the same screen here and in Chromium, one above the other: shots/<name>.png (ours on top)
-S=/tmp/claude-0/s/825964153671/scratchpad; cd /mnt/frigate_ssd/claude-ext/switch-ext/kiultimate/native/port; rm -f $S/shots/*.ppm
+S=/tmp/claude-0/s/825964153671/scratchpad; cd "$(dirname "$0")/.."; rm -f $S/shots/*.ppm
 KI_SHOT_DIR=$S/shots KI_SHOT_AT=$3 WIDE=700 sh pc.sh "?go=$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1]))' "$2")" $(($3+10)) ${4:-90} | grep -E 'ERR|PAGE|page:|exit|error|WARN'
 VFX=1 timeout 100 node $S/scripts/cdp-page.js http://127.0.0.1:8643/ "$2" $S/shots/ref.png ${5:-6000}
 python3 -c "
