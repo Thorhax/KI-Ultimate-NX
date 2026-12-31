@@ -14,7 +14,7 @@ for n in os.listdir(out):
 for f in ('index.html', 'app.js', 'NOTICES.txt'): shutil.copyfile(os.path.join(here, f), os.path.join(out, f))
 os.makedirs(os.path.join(out, 'lib')); os.makedirs(os.path.join(out, 'tools'))
 for f in sorted(os.listdir(os.path.join(here, 'lib'))):
-    if f.endswith('.js'): shutil.copyfile(os.path.join(here, 'lib', f), os.path.join(out, 'lib', f))
+    if f.endswith(('.js', '.mjs')): shutil.copyfile(os.path.join(here, 'lib', f), os.path.join(out, 'lib', f))
 shutil.copyfile(os.path.join(here, 'build-clang-wasm.sh'), os.path.join(out, 'tools', 'build-clang-wasm.sh'))
 shutil.copytree(rel, os.path.join(out, 'release'))
 open(os.path.join(out, '.nojekyll'), 'w').close()   # GitHub Pages: the files as they are
